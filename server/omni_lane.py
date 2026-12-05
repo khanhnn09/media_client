@@ -136,29 +136,57 @@ def ensure_vids_doc(worker, log=None) -> str | None:
         if '/videos/' in cur and '/d/' in cur:
             return cur
         log('warn', f'Tài liệu Vids đã nhớ không mở được ({cur[:80]}) — tạo tài liệu mới')
-    if not worker._ensure_google_login(omni_be.VIDS_HOME_URL):
+    def _wait_doc(secs):
+        t0 = time.time()
+        while time.time() - t0 < secs:
+            cur = d.current_url or ''
+            if '/videos/' in cur and '/d/' in cur:
+                return cur
+            time.sleep(1)
         return None
-    btn = None
-    for _ in range(20):
-        btn = d.execute_script("return document.querySelector('.docs-homescreen-templates-templateview')")
+
+    # (2026-12-05) Google đổi trang chủ Vids (ô "Video trống / Ghi / Tải lên / Mẫu…"), thẻ
+    # `.docs-homescreen-templates-templateview` không còn → mọi tài khoản báo "Không thấy nút".
+    # Mở THẲNG link tạo tài liệu trống (đã thử thật cả tài khoản cũ); nút trên trang chủ chỉ
+    # còn là dự phòng nếu link không vào được tài liệu.
+    if not worker._ensure_google_login(_NEW_DOC_CREATE_URL):
+        return None
+    cur = _wait_doc(40)
+    if not cur:
+        log('warn', f'Mở {_NEW_DOC_CREATE_URL} chưa vào tài liệu ({(d.current_url or "")[:80]}) — '
+                    f'thử nút trên trang chủ Vids. Trang đang hiện: {_page_snippet(d)}')
+        try:
+            d.get(omni_be.VIDS_HOME_URL)
+        except Exception as e:
+            log('warn', f'Mở trang chủ Vids lỗi: {e}')
+        btn = None
+        for _ in range(10):
+            btn = d.execute_script("return document.querySelector(%s)" % json.dumps(_NEW_DOC_BTN_SELECTOR))
+            if btn:
+                break
+            time.sleep(1)
         if btn:
-            break
-        time.sleep(1)
-    if not btn:
-        log('error', 'Không thấy nút "Bắt đầu một video mới" trên trang chủ Vids')
-        return None
-    worker._cdp_click_el(btn)
-    t0 = time.time()
-    while time.time() - t0 < 40:
-        cur = d.current_url or ''
-        if '/d/' in cur:
-            _save_doc(key, cur.split('?')[0].split('#')[0])
-            log('ok', f'Đã tạo tài liệu Vids làm ngữ cảnh: {cur[:90]}')
-            time.sleep(5)
-            return cur
-        time.sleep(1)
-    log('error', 'Bấm "Bắt đầu một video mới" nhưng không vào được tài liệu nào')
+            worker._cdp_click_el(btn)
+            cur = _wait_doc(40)
+    if cur:
+        _save_doc(key, cur.split('?')[0].split('#')[0])
+        log('ok', f'Đã tạo tài liệu Vids làm ngữ cảnh: {cur[:90]}')
+        time.sleep(5)
+        return cur
+    log('error', 'Không tạo được tài liệu Vids (cả nút trên trang chủ lẫn link tạo trực tiếp). '
+                 f'URL: {(d.current_url or "")[:120]} — trang đang hiện: {_page_snippet(d)}. '
+                 'Tài khoản có thể chưa được dùng Google Vids hoặc đang kẹt màn hình chào — '
+                 'mở login browser của profile vào docs.google.com/videos để xem.')
     return None
+
+
+def _page_snippet(d, n: int = 300) -> str:
+    """Đoạn chữ đầu trang (1 dòng) — để log biết Google đang hiện màn hình gì."""
+    try:
+        txt = d.execute_script("return (document.body&&document.body.innerText||'')") or ''
+    except Exception:
+        return '(không đọc được)'
+    return ' '.join(txt.split())[:n] or '(trang trống)'
 
 
 def omni_enabled_for(profile: dict) -> bool:
@@ -535,8 +563,8 @@ class OmniLane:
         self._start_task(t, pending, attempt + 1)
 
     def _rotate_doc(self) -> bool:
-        """(2026-09-29) Có task lỗi → về trang chủ Vids (`VIDS_HOME_URL`), bấm
-        "Bắt đầu một video mới" để tạo tài liệu MỚI, lưu lại (`omni_docs.json`)
+        """(2026-09-29) Có task lỗi → mở link tạo tài liệu (`_NEW_DOC_CREATE_URL`; dự phòng:
+        nút "Bắt đầu một video mới" trên trang chủ Vids) để tạo tài liệu MỚI, lưu lại (`omni_docs.json`)
         để mọi task sau — kể cả lần mở tool sau — chạy trên tài liệu mới này.
         Chạy qua CDP của tab Omni, không đụng phiên Selenium của VEO. Chỉ gọi khi
         tab rảnh (giữa 2 lô) vì điều hướng làm mất kết quả task đang tạo."""
@@ -545,58 +573,53 @@ class OmniLane:
             return False
         self._new_doc_at = now
         old = self.doc_url or ''
-        self._log('info', f'Có task lỗi — về {omni_be.VIDS_HOME_URL} tạo tài liệu Vids mới')
+        self._log('info', f'Có task lỗi — mở {_NEW_DOC_CREATE_URL} tạo tài liệu Vids mới')
         try:
-            url = self.tab.navigate(omni_be.VIDS_HOME_URL, wait=40)
-            if 'accounts.google.com' in url:
-                self._log('warn', 'Trang chủ Vids đá ra trang đăng nhập — chờ đăng nhập lại')
+            # (2026-12-05) Google đổi trang chủ Vids, thẻ mẫu cũ không còn → mở THẲNG link tạo
+            # tài liệu trống trước; nút trên trang chủ chỉ là dự phòng.
+            url = self.tab.navigate(_NEW_DOC_CREATE_URL, wait=40)
+            if 'accounts.google.com' in (url or ''):
+                self._log('warn', 'Mở Vids bị đá ra trang đăng nhập — chờ đăng nhập lại')
                 self.need_relogin = True
                 return False
-            rect = None
-            for _ in range(20):
-                rect = self.tab.evaluate(
-                    "(()=>{const e=document.querySelector(%s);if(!e)return null;"
-                    "e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();"
-                    "return r.width&&r.height?{x:r.left+r.width/2,y:r.top+r.height/2}:null})()"
-                    % json.dumps(_NEW_DOC_BTN_SELECTOR), timeout=10, await_promise=False)
+            new = self._wait_new_doc(old, 20)
+            if not new:
+                self._log('warn', f'{_NEW_DOC_CREATE_URL} chưa vào tài liệu mới — thử nút trên trang chủ Vids')
+                self.tab.navigate(omni_be.VIDS_HOME_URL, wait=40)
+                rect = None
+                for _ in range(10):
+                    rect = self.tab.evaluate(
+                        "(()=>{const e=document.querySelector(%s);if(!e)return null;"
+                        "e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();"
+                        "return r.width&&r.height?{x:r.left+r.width/2,y:r.top+r.height/2}:null})()"
+                        % json.dumps(_NEW_DOC_BTN_SELECTOR), timeout=10, await_promise=False)
+                    if rect:
+                        break
+                    time.sleep(1)
                 if rect:
-                    break
-                time.sleep(1)
-            if not rect:
-                self._new_doc_fails += 1
-                self._log('error', 'Không thấy nút "Bắt đầu một video mới" trên trang chủ Vids')
-                return False
-            # (2026-09-29) Tab Omni nằm NỀN (driver quay về tab VEO) — Chrome hay bỏ qua
-            # chuột CDP gửi vào tab nền, nên bấm xong mà không đổi trang. Thử lần lượt:
-            # chuột CDP (đủ field `buttons`) → sự kiện chuột JS ngay trên phần tử →
-            # mở thẳng URL tạo tài liệu. KHÔNG đưa tab Omni lên trước vì tab VEO sẽ
-            # thành tab nền và dính đúng lỗi này.
-            x, y = rect['x'], rect['y']
-            self.tab.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y})
-            for t, b in (('mousePressed', 1), ('mouseReleased', 0)):
-                self.tab.send('Input.dispatchMouseEvent',
-                              {'type': t, 'x': x, 'y': y, 'button': 'left', 'buttons': b, 'clickCount': 1})
-            new = self._wait_new_doc(old, 12)
-            if not new:
-                self._log('warn', 'Chuột CDP không mở được tài liệu (tab nền?) — thử sự kiện chuột JS')
-                self.tab.evaluate(
-                    "(()=>{const e=document.querySelector(%s);if(!e)return false;"
-                    "const r=e.getBoundingClientRect(),o={bubbles:true,cancelable:true,view:window,"
-                    "clientX:r.left+r.width/2,clientY:r.top+r.height/2,button:0};"
-                    "for(const t of ['pointerover','mouseover','pointerdown','mousedown'])"
-                    "e.dispatchEvent(new (t.startsWith('pointer')?PointerEvent:MouseEvent)(t,{...o,buttons:1}));"
-                    "for(const t of ['pointerup','mouseup','click'])"
-                    "e.dispatchEvent(new (t.startsWith('pointer')?PointerEvent:MouseEvent)(t,{...o,buttons:0}));"
-                    "return true})()" % json.dumps(_NEW_DOC_BTN_SELECTOR), timeout=10, await_promise=False)
-                new = self._wait_new_doc(old, 12)
-            if not new:
-                self._log('warn', f'Vẫn chưa vào tài liệu mới — thử mở thẳng {_NEW_DOC_CREATE_URL}')
-                self.tab.navigate(_NEW_DOC_CREATE_URL, wait=40)
-                new = self._wait_new_doc(old, 20)
+                    # Tab Omni nằm NỀN — Chrome hay bỏ qua chuột CDP gửi vào tab nền; thử
+                    # chuột CDP rồi tới sự kiện chuột JS. KHÔNG đưa tab Omni lên trước.
+                    x, y = rect['x'], rect['y']
+                    self.tab.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y})
+                    for t, bt in (('mousePressed', 1), ('mouseReleased', 0)):
+                        self.tab.send('Input.dispatchMouseEvent',
+                                      {'type': t, 'x': x, 'y': y, 'button': 'left', 'buttons': bt, 'clickCount': 1})
+                    new = self._wait_new_doc(old, 12)
+                    if not new:
+                        self.tab.evaluate(
+                            "(()=>{const e=document.querySelector(%s);if(!e)return false;"
+                            "const r=e.getBoundingClientRect(),o={bubbles:true,cancelable:true,view:window,"
+                            "clientX:r.left+r.width/2,clientY:r.top+r.height/2,button:0};"
+                            "for(const t of ['pointerover','mouseover','pointerdown','mousedown'])"
+                            "e.dispatchEvent(new (t.startsWith('pointer')?PointerEvent:MouseEvent)(t,{...o,buttons:1}));"
+                            "for(const t of ['pointerup','mouseup','click'])"
+                            "e.dispatchEvent(new (t.startsWith('pointer')?PointerEvent:MouseEvent)(t,{...o,buttons:0}));"
+                            "return true})()" % json.dumps(_NEW_DOC_BTN_SELECTOR), timeout=10, await_promise=False)
+                        new = self._wait_new_doc(old, 12)
             if not new:
                 self._new_doc_fails += 1
-                self._log('error', f'Bấm "Bắt đầu một video mới" nhưng không vào được tài liệu mới '
-                                   f'(lần {self._new_doc_fails}/{_NEW_DOC_MAX_FAILS})')
+                self._log('error', f'Không tạo được tài liệu Vids mới (lần {self._new_doc_fails}/'
+                                   f'{_NEW_DOC_MAX_FAILS}) — kiểm tra tài khoản đã dùng được Google Vids chưa')
                 return False
             time.sleep(5)                       # chờ tài liệu tải xong (docs-est, api key)
             _save_doc(_doc_key(self.w.profile), new)
