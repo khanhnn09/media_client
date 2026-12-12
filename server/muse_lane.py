@@ -358,10 +358,11 @@ _MEDIA_JS = """(function(){
     var i = b.querySelector('img[src^="blob:"]');
     var poster = b.getAttribute('data-hatch-video-poster') || (isVid && i ? i.src : '');
     if (isVid) {
-      // `src` = khoá ỔN ĐỊNH (poster không đổi khi rê chuột); link video thật nằm ở `video` (rỗng nếu chưa tạo).
-      var key = poster || vsrc;
-      if (!key) return;
-      out.push({kind:'video', label:l, src:key, video:vsrc, ctx: ctxOf(b), after: afterOf(b)});
+      // `src` = khoá ỔN ĐỊNH = nhãn ô (tên file có uuid). Sau khi tải lại trang, ô video có thể chỉ là ô
+      // xám + "0:10", CHƯA có poster lẫn <video> — nên không dùng poster làm khoá. Link video thật nằm ở
+      // `video` (rỗng nếu chưa tạo); `poster` chỉ để tham khảo.
+      out.push({kind:'video', label:l, src:'video:' + l, video:vsrc, poster:poster,
+                ctx: ctxOf(b), after: afterOf(b)});
       return;
     }
     if (!i) return;
@@ -370,7 +371,54 @@ _MEDIA_JS = """(function(){
   return out;
 })()"""
 
-_FOCUS_JS = "(function(){var t=document.querySelector('textarea'); if(!t) return false; t.focus(); return true;})()"
+# Tình trạng nạp các ô media: tổng số ô + số ô ảnh/poster CHƯA tải xong (img chưa complete/naturalWidth=0).
+# Ô video mới hiện có thể chưa có cả <img> poster (data-hatch-video-poster rỗng) — cũng tính là chưa xong.
+_MEDIA_LOAD_JS = """(function(){
+  var cells = Array.from(document.querySelectorAll('[aria-label]')).filter(function(b){
+    var l = b.getAttribute('aria-label') || '';
+    return b.getAttribute('data-hatch-video-wrapper') === 'true'
+           || /animated video|^(Mở |Open |Xem |View )(video|hình ảnh|generated image|image)/i.test(l);
+  });
+  var pending = 0;
+  cells.forEach(function(b){
+    if (b.getAttribute('data-hatch-video-wrapper') === 'true') {
+      // Ô video: dấu hiệu đã dựng xong là có thời lượng ("0:10") hoặc đã có <video>. Poster có thể
+      // không bao giờ tải (đã gặp thật) nên KHÔNG chờ poster.
+      if (!b.querySelector('video') && !/\\d+:\\d{2}/.test(b.innerText || '')) pending++;
+      return;
+    }
+    var i = b.querySelector('img');
+    if (!i || !i.complete || !i.naturalWidth) pending++;
+  });
+  return {n: cells.length, pending: pending};
+})()"""
+# Bắt file Muse tạo khi bấm "Download": ghi lại blob (URL.createObjectURL) và CHẶN thẻ <a download> lưu
+# file xuống ổ đĩa (chỉ cần dữ liệu). Cài lặp lại vô hại; reset danh sách mỗi lần.
+_DL_HOOK_JS = """(function(){
+  window.__museDl = [];
+  if (window.__museDlHook2) return true;
+  window.__museDlHook2 = 1;
+  var oc = URL.createObjectURL;
+  URL.createObjectURL = function(o){ var u = oc.apply(this, arguments);
+    try { window.__museDl.push({u:u, type:(o && o.type) || '', size:(o && o.size) || 0}); } catch(e) {}
+    return u; };
+  var ac = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function(){
+    if (window.__museDlBlock && this.download) { window.__museDl.push({u:this.href, type:'anchor', name:this.download}); return; }
+    return ac.apply(this, arguments); };
+  // Muse thu hồi blob NGAY sau khi bấm tải (đã gặp thật: đọc lại → "Failed to fetch"). Trong lúc tool tải,
+  // bỏ qua lệnh thu hồi; tool tự thu hồi sau khi đọc xong (`_FETCH_JS` + revoke).
+  var rv = URL.revokeObjectURL;
+  window.__museRevoke = rv;
+  URL.revokeObjectURL = function(u){ if (window.__museDlBlock) return; return rv.apply(this, arguments); };
+  return true;
+})()"""
+_SCROLL_BOTTOM_JS = """(function(){
+  var log = document.querySelector('[role=log]');
+  var el = log; while (el && el.scrollHeight <= el.clientHeight + 4) el = el.parentElement;
+  (el || document.scrollingElement).scrollTop = 1e9; return true;})()"""
+
+_FOCUS_JS ="(function(){var t=document.querySelector('textarea'); if(!t) return false; t.focus(); return true;})()"
 _CLEAR_JS = ("(function(){var t=document.querySelector('textarea'); if(!t) return false;"
              "var d=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value');"
              "d.set.call(t,''); t.dispatchEvent(new Event('input',{bubbles:true})); t.focus(); return true;})()")
@@ -860,6 +908,34 @@ class MuseLane:
 
     _RECOVER_RECENT_MEDIA = 10      # số ô media (ảnh + video) mới nhất được soi lại trước mỗi lô
 
+    def _reload_and_wait_media(self, timeout: float = 60):
+        """Tải lại trang Muse (chat ở muse.ai/ là 1 luồng duy nhất nên không mất lịch sử), chờ ô chat sẵn
+        sàng, cuộn xuống cuối, rồi chờ các ô media nạp xong: số ô ổn định 3 lần đọc liên tiếp và không còn
+        ảnh/poster nào đang tải. Ô video của Muse nạp chậm — quét sớm sẽ thấy thiếu ô hoặc ô chưa có poster."""
+        self.tab.send('Page.reload', {'ignoreCache': False}, timeout=30)
+        time.sleep(3)
+        end = time.time() + timeout
+        while time.time() < end and not self._stopped():
+            if self._state().get('ready'):
+                break
+            time.sleep(1)
+        last, stable = None, 0
+        while time.time() < end and not self._stopped():
+            try:
+                self.tab.evaluate(_SCROLL_BOTTOM_JS, timeout=10, await_promise=False)
+                st = self.tab.evaluate(_MEDIA_LOAD_JS, timeout=10, await_promise=False) or {}
+            except Exception:
+                st = {}
+            n, pending = st.get('n', 0), st.get('pending', 0)
+            stable = stable + 1 if (n == last and pending == 0) else 0
+            last = n
+            if stable >= 3:
+                self._log('info', f'🔄 Đã tải lại trang Muse — {n} ô media nạp xong, bắt đầu soi kết quả có sẵn')
+                return
+            time.sleep(1.5)
+        self._log('warn', f'Trang Muse chưa nạp xong hết ô media sau {timeout:.0f}s '
+                          f'(đang có {last or 0} ô) — vẫn soi với những gì đã thấy')
+
     def _recover_for_batch(self, tasks: list) -> list:
         """Trước khi gửi: quét media Muse ĐÃ CÓ trên trang (vd video tạo xong nhưng trước đây bị báo nhầm
         'sai loại'), ô nào khớp ĐÚNG `TASK_<id>` của task đang nhận thì tải về luôn, không gửi lại Muse.
@@ -877,6 +953,7 @@ class MuseLane:
         if not cands:
             return tasks
         try:
+            self._reload_and_wait_media()
             # Chỉ 10 ô media (ảnh lẫn video) mới nhất trên trang (DOM theo thứ tự thời gian) — không quét cả lịch sử chat.
             media = self._media()[-self._RECOVER_RECENT_MEDIA:]
             media = [m for m in media if m['src'] not in self._seen]
@@ -1048,25 +1125,105 @@ class MuseLane:
         raise RuntimeError('Đính ảnh tham chiếu không thành công (không thấy nút gỡ đính kèm)')
 
     # ── nhận kết quả ──────────────────────────────────────────────────────────
-    def _mount_video(self, media: dict, timeout: float = 12) -> str:
+    def _cdp_click(self, x: float, y: float):
+        for t in ('mouseMoved', 'mousePressed', 'mouseReleased'):
+            self.tab.send('Input.dispatchMouseEvent', {
+                'type': t, 'x': x, 'y': y, 'button': 'none' if t == 'mouseMoved' else 'left',
+                'buttons': 1 if t == 'mousePressed' else 0, 'clickCount': 1}, timeout=10)
+
+    def _escape(self):
+        for t in ('keyDown', 'keyUp'):
+            try:
+                self.tab.send('Input.dispatchKeyEvent', {'type': t, 'key': 'Escape', 'code': 'Escape',
+                                                         'windowsVirtualKeyCode': 27}, timeout=10)
+            except Exception:
+                pass
+
+    def _download_video(self, media: dict, timeout: float = 90) -> str:
+        """Lấy video qua menu của tin nhắn Muse: "More options" › "Download". Muse tự tải file về thành
+        blob rồi tạo <a download> — móc `_DL_HOOK_JS` bắt blob đó và chặn bước lưu xuống ổ đĩa. Chạy được cả
+        khi ô video còn xám (chưa có poster/<video>), là trạng thái hay gặp sau khi tải lại trang.
+        Trả blob URL (video/mp4) hoặc '' nếu không lấy được."""
+        sel = json.dumps(media.get('label') or '')
+        msg = ("var l=%s;var b=Array.from(document.querySelectorAll('[aria-label]'))"
+               ".find(function(e){return e.getAttribute('aria-label')===l;}); if(!b) return null;"
+               "var log=b.closest('[role=log]'); var msg=b;"
+               "while(log&&msg.parentElement&&msg.parentElement!==log) msg=msg.parentElement;" % sel)
+        try:
+            self.tab.evaluate(_DL_HOOK_JS, timeout=10, await_promise=False)
+            self.tab.evaluate('window.__museDlBlock = true', timeout=10, await_promise=False)
+            pos = self.tab.evaluate(
+                "(function(){" + msg + "var m=msg.querySelector('button[aria-label=\"More options\"],"
+                "button[aria-label=\"Tùy chọn khác\"],button[aria-label=\"Thêm tùy chọn\"]');"
+                "if(!m) return null; m.scrollIntoView({block:'center'}); var q=m.getBoundingClientRect();"
+                "return [q.x+q.width/2, q.y+q.height/2];})()", timeout=10, await_promise=False)
+            if not pos:
+                return ''
+            time.sleep(0.4)
+            self._cdp_click(*pos)
+            item = None
+            for _ in range(10):
+                time.sleep(0.4)
+                item = self.tab.evaluate(
+                    "(function(){var x=Array.from(document.querySelectorAll('[role=menuitem]')).find(function(e){"
+                    "return /^\\s*(download|tải xuống|tải về)\\s*$/i.test(e.innerText||'');});"
+                    "if(!x) return null; var q=x.getBoundingClientRect(); return [q.x+q.width/2, q.y+q.height/2];})()",
+                    timeout=10, await_promise=False)
+                if item:
+                    break
+            if not item:
+                self._escape()
+                return ''
+            self._cdp_click(*item)
+            end = time.time() + timeout
+            while time.time() < end:
+                got = self.tab.evaluate('window.__museDl', timeout=10, await_promise=False) or []
+                vid = next((g for g in got if (g.get('type') or '').startswith('video/')), None)
+                if vid:
+                    return vid['u']
+                anc = next((g for g in got if g.get('type') == 'anchor'), None)
+                if anc:
+                    return anc['u']
+                time.sleep(1)
+            return ''
+        except Exception as e:
+            self._log('warn', f'Tải video qua menu Download lỗi: {e}')
+            return ''
+        finally:
+            try:
+                self.tab.evaluate('window.__museDlBlock = false', timeout=10, await_promise=False)
+            except Exception:
+                pass
+
+    def _mount_video(self, media: dict, timeout: float = 25) -> str:
         """Muse chỉ tạo thẻ <video> khi chuột THẬT rê vào ô video (sự kiện JS giả không đủ — đã thử).
-        Cuộn ô vào giữa màn hình, rê chuột bằng CDP `Input.dispatchMouseEvent`, chờ thẻ video có src."""
+        Cuộn ô vào giữa màn hình, CHỜ poster của ô nạp xong (ô video nạp chậm, rê chuột lúc chưa xong thì
+        Muse không tạo video), rồi rê chuột bằng CDP `Input.dispatchMouseEvent`, chờ thẻ video có src."""
         sel = json.dumps(media.get('label') or '')
         find = ("(function(){var l=%s;var b=Array.from(document.querySelectorAll('[aria-label]'))"
                 ".find(function(e){return e.getAttribute('aria-label')===l;});" % sel)
+        loaded = find + ("if(!b) return false; b.scrollIntoView({block:'center'}); var i=b.querySelector('img');"
+                         "return !!(b.querySelector('video') || (i && i.complete && i.naturalWidth));})()")
+        t_load = time.time() + 15
+        while time.time() < t_load and not self.tab.evaluate(loaded, timeout=10, await_promise=False):
+            time.sleep(0.5)
         rect = self.tab.evaluate(find + "if(!b) return null; b.scrollIntoView({block:'center'});"
                                  "var r=b.getBoundingClientRect(); return [r.left+r.width/2, r.top+r.height/2];})()",
                                  timeout=10, await_promise=False)
         if not rect:
             return ''
         time.sleep(0.4)
-        rect = self.tab.evaluate(find + "if(!b) return null; var r=b.getBoundingClientRect();"
-                                 "return [r.left+r.width/2, r.top+r.height/2];})()",
-                                 timeout=10, await_promise=False) or rect
+        pos = find + "if(!b) return null; var r=b.getBoundingClientRect(); return [r.left+r.width/2, r.top+r.height/2];})()"
         read = find + "if(!b) return ''; var v=b.querySelector('video'); return v ? (v.currentSrc||v.src||'') : '';})()"
         end = time.time() + timeout
         while time.time() < end:
-            for dx in (0, 6):     # nhích 1 chút để chắc chắn phát sinh sự kiện "đi vào"
+            # Đo lại vị trí mỗi vòng (ô khác nạp xong làm layout xê dịch); đưa chuột RA ngoài rồi VÀO lại
+            # để chắc chắn phát sinh sự kiện "đi vào" mới.
+            rect = self.tab.evaluate(pos, timeout=10, await_promise=False) or rect
+            self.tab.send('Input.dispatchMouseEvent', {
+                'type': 'mouseMoved', 'x': 2, 'y': 2, 'button': 'none'}, timeout=10)
+            time.sleep(0.2)
+            for dx in (0, 6):
                 self.tab.send('Input.dispatchMouseEvent', {
                     'type': 'mouseMoved', 'x': rect[0] + dx, 'y': rect[1], 'button': 'none'}, timeout=10)
             for _ in range(4):
@@ -1083,10 +1240,21 @@ class MuseLane:
             raise RuntimeError(f'Muse trả {media.get("kind")} nhưng task cần {want} — không cập nhật')
         src = media['src']
         if media['kind'] == 'video':
-            src = media.get('video') or self._mount_video(media)
+            # Ưu tiên: link <video> đã có → menu "More options › Download" (chạy được cả khi ô còn xám chưa
+            # tải hình) → dự phòng cuối: rê chuột cho Muse tạo thẻ <video>.
+            dl = '' if media.get('video') else self._download_video(media)
+            src = media.get('video') or dl or self._mount_video(media)
             if not src:
-                raise RuntimeError('Không lấy được file video từ Muse (thẻ video chưa được tạo khi rê chuột)')
+                raise RuntimeError('Không lấy được file video từ Muse (menu Download và rê chuột đều không ra file)')
+        else:
+            dl = ''
         r = self.tab.evaluate(_FETCH_JS % json.dumps(src), timeout=240) or {}
+        if dl:
+            try:    # blob do tool giữ lại (không cho Muse thu hồi) — đọc xong thì thu hồi
+                self.tab.evaluate('(window.__museRevoke||URL.revokeObjectURL).call(URL, %s)' % json.dumps(dl),
+                                  timeout=10, await_promise=False)
+            except Exception:
+                pass
         if r.get('error') or not r.get('b64'):
             raise RuntimeError(f'Tải kết quả lỗi: {r.get("error") or "rỗng"}')
         mime = (r.get('type') or '').lower()
