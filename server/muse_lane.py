@@ -349,10 +349,23 @@ _MEDIA_JS = """(function(){
     var l = b.getAttribute('aria-label') || '';
     if (!LAB.test(l)) return;
     var v = b.querySelector('video');
-    var i = v ? null : b.querySelector('img[src^="blob:"]');
-    if (!v && !i) return;
-    out.push({kind: v ? 'video' : 'image', label:l, src: v ? (v.currentSrc||v.src) : i.src,
-              ctx: ctxOf(b), after: afterOf(b)});
+    var vsrc = v ? (v.currentSrc || v.src || '') : '';
+    // (2026-12-12) Muse đổi giao diện: ô video giờ chỉ hiện ẢNH POSTER (data-hatch-video-wrapper,
+    // data-hatch-video-ready="false"), thẻ <video> chỉ được tạo khi chuột rê vào. Nhận diện video theo
+    // thuộc tính wrapper / nhãn "video", KHÔNG theo sự có mặt của thẻ <video> nữa.
+    var isVid = !!v || b.getAttribute('data-hatch-video-wrapper') === 'true'
+                || /animated video|^(Mở |Open |Xem |View )video/i.test(l);
+    var i = b.querySelector('img[src^="blob:"]');
+    var poster = b.getAttribute('data-hatch-video-poster') || (isVid && i ? i.src : '');
+    if (isVid) {
+      // `src` = khoá ỔN ĐỊNH (poster không đổi khi rê chuột); link video thật nằm ở `video` (rỗng nếu chưa tạo).
+      var key = poster || vsrc;
+      if (!key) return;
+      out.push({kind:'video', label:l, src:key, video:vsrc, ctx: ctxOf(b), after: afterOf(b)});
+      return;
+    }
+    if (!i) return;
+    out.push({kind:'image', label:l, src:i.src, ctx: ctxOf(b), after: afterOf(b)});
   });
   return out;
 })()"""
@@ -986,12 +999,45 @@ class MuseLane:
         raise RuntimeError('Đính ảnh tham chiếu không thành công (không thấy nút gỡ đính kèm)')
 
     # ── nhận kết quả ──────────────────────────────────────────────────────────
+    def _mount_video(self, media: dict, timeout: float = 12) -> str:
+        """Muse chỉ tạo thẻ <video> khi chuột THẬT rê vào ô video (sự kiện JS giả không đủ — đã thử).
+        Cuộn ô vào giữa màn hình, rê chuột bằng CDP `Input.dispatchMouseEvent`, chờ thẻ video có src."""
+        sel = json.dumps(media.get('label') or '')
+        find = ("(function(){var l=%s;var b=Array.from(document.querySelectorAll('[aria-label]'))"
+                ".find(function(e){return e.getAttribute('aria-label')===l;});" % sel)
+        rect = self.tab.evaluate(find + "if(!b) return null; b.scrollIntoView({block:'center'});"
+                                 "var r=b.getBoundingClientRect(); return [r.left+r.width/2, r.top+r.height/2];})()",
+                                 timeout=10, await_promise=False)
+        if not rect:
+            return ''
+        time.sleep(0.4)
+        rect = self.tab.evaluate(find + "if(!b) return null; var r=b.getBoundingClientRect();"
+                                 "return [r.left+r.width/2, r.top+r.height/2];})()",
+                                 timeout=10, await_promise=False) or rect
+        read = find + "if(!b) return ''; var v=b.querySelector('video'); return v ? (v.currentSrc||v.src||'') : '';})()"
+        end = time.time() + timeout
+        while time.time() < end:
+            for dx in (0, 6):     # nhích 1 chút để chắc chắn phát sinh sự kiện "đi vào"
+                self.tab.send('Input.dispatchMouseEvent', {
+                    'type': 'mouseMoved', 'x': rect[0] + dx, 'y': rect[1], 'button': 'none'}, timeout=10)
+            for _ in range(4):
+                src = self.tab.evaluate(read, timeout=10, await_promise=False) or ''
+                if src:
+                    return src
+                time.sleep(0.5)
+        return ''
+
     def _finish(self, task: dict, media: dict):
         tid = task['id']
         want = 'video' if is_video_task(task) else 'image'
         if media.get('kind') != want:
             raise RuntimeError(f'Muse trả {media.get("kind")} nhưng task cần {want} — không cập nhật')
-        r = self.tab.evaluate(_FETCH_JS % json.dumps(media['src']), timeout=240) or {}
+        src = media['src']
+        if media['kind'] == 'video':
+            src = media.get('video') or self._mount_video(media)
+            if not src:
+                raise RuntimeError('Không lấy được file video từ Muse (thẻ video chưa được tạo khi rê chuột)')
+        r = self.tab.evaluate(_FETCH_JS % json.dumps(src), timeout=240) or {}
         if r.get('error') or not r.get('b64'):
             raise RuntimeError(f'Tải kết quả lỗi: {r.get("error") or "rỗng"}')
         mime = (r.get('type') or '').lower()
