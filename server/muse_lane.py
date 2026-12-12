@@ -908,17 +908,10 @@ class MuseLane:
 
     _RECOVER_RECENT_MEDIA = 10      # số ô media (ảnh + video) mới nhất được soi lại trước mỗi lô
 
-    def _reload_and_wait_media(self, timeout: float = 60):
-        """Tải lại trang Muse (chat ở muse.ai/ là 1 luồng duy nhất nên không mất lịch sử), chờ ô chat sẵn
-        sàng, cuộn xuống cuối, rồi chờ các ô media nạp xong: số ô ổn định 3 lần đọc liên tiếp và không còn
-        ảnh/poster nào đang tải. Ô video của Muse nạp chậm — quét sớm sẽ thấy thiếu ô hoặc ô chưa có poster."""
-        self.tab.send('Page.reload', {'ignoreCache': False}, timeout=30)
-        time.sleep(3)
+    def _wait_media_loaded(self, timeout: float = 20):
+        """KHÔNG tải lại trang (chỉ tải lại khi test thủ công). Cuộn chat xuống cuối rồi chờ các ô media
+        đang có nạp xong: số ô ổn định 3 lần đọc liên tiếp và không còn ảnh/poster nào đang tải."""
         end = time.time() + timeout
-        while time.time() < end and not self._stopped():
-            if self._state().get('ready'):
-                break
-            time.sleep(1)
         last, stable = None, 0
         while time.time() < end and not self._stopped():
             try:
@@ -930,11 +923,8 @@ class MuseLane:
             stable = stable + 1 if (n == last and pending == 0) else 0
             last = n
             if stable >= 3:
-                self._log('info', f'🔄 Đã tải lại trang Muse — {n} ô media nạp xong, bắt đầu soi kết quả có sẵn')
                 return
-            time.sleep(1.5)
-        self._log('warn', f'Trang Muse chưa nạp xong hết ô media sau {timeout:.0f}s '
-                          f'(đang có {last or 0} ô) — vẫn soi với những gì đã thấy')
+            time.sleep(1)
 
     def _recover_for_batch(self, tasks: list) -> list:
         """Trước khi gửi: quét media Muse ĐÃ CÓ trên trang (vd video tạo xong nhưng trước đây bị báo nhầm
@@ -953,7 +943,7 @@ class MuseLane:
         if not cands:
             return tasks
         try:
-            self._reload_and_wait_media()
+            self._wait_media_loaded()
             # Chỉ 10 ô media (ảnh lẫn video) mới nhất trên trang (DOM theo thứ tự thời gian) — không quét cả lịch sử chat.
             media = self._media()[-self._RECOVER_RECENT_MEDIA:]
             media = [m for m in media if m['src'] not in self._seen]
@@ -1153,11 +1143,15 @@ class MuseLane:
             self.tab.evaluate(_DL_HOOK_JS, timeout=10, await_promise=False)
             self.tab.evaluate('window.__museDlBlock = true', timeout=10, await_promise=False)
             pos = self.tab.evaluate(
-                "(function(){" + msg + "var m=msg.querySelector('button[aria-label=\"More options\"],"
-                "button[aria-label=\"Tùy chọn khác\"],button[aria-label=\"Thêm tùy chọn\"]');"
+                "(function(){" + msg + "var m=Array.from(msg.querySelectorAll("
+                "'button[data-pel-click=\"chat_message_overflow_open\"],button[aria-label=\"More options\"],"
+                "button[aria-label=\"Tùy chọn khác\"],button[aria-label=\"Thêm tùy chọn\"],"
+                "button[aria-haspopup=\"menu\"]')).find(function(e){var r=e.getBoundingClientRect();"
+                "return r.width>0&&r.height>0;});"
                 "if(!m) return null; m.scrollIntoView({block:'center'}); var q=m.getBoundingClientRect();"
                 "return [q.x+q.width/2, q.y+q.height/2];})()", timeout=10, await_promise=False)
             if not pos:
+                self._log('warn', 'Tải video: không thấy nút "More options" của tin nhắn chứa video')
                 return ''
             time.sleep(0.4)
             self._cdp_click(*pos)
@@ -1165,13 +1159,18 @@ class MuseLane:
             for _ in range(10):
                 time.sleep(0.4)
                 item = self.tab.evaluate(
-                    "(function(){var x=Array.from(document.querySelectorAll('[role=menuitem]')).find(function(e){"
-                    "return /^\\s*(download|tải xuống|tải về)\\s*$/i.test(e.innerText||'');});"
+                    "(function(){var x=document.querySelector('[role=menuitem][data-pel-click=\"media_download\"]')"
+                    "||Array.from(document.querySelectorAll('[role=menuitem]')).find(function(e){"
+                    "return /^\\s*(download|tải xuống|tải về)\\s*$/i.test((e.innerText||'').normalize('NFC'));});"
                     "if(!x) return null; var q=x.getBoundingClientRect(); return [q.x+q.width/2, q.y+q.height/2];})()",
                     timeout=10, await_promise=False)
                 if item:
                     break
             if not item:
+                names = self.tab.evaluate("Array.from(document.querySelectorAll('[role=menuitem]'))"
+                                          ".map(function(e){return (e.innerText||'').trim();})",
+                                          timeout=10, await_promise=False)
+                self._log('warn', f'Tải video: menu không có mục Download (thấy: {names})')
                 self._escape()
                 return ''
             self._cdp_click(*item)
@@ -1185,6 +1184,7 @@ class MuseLane:
                 if anc:
                     return anc['u']
                 time.sleep(1)
+            self._log('warn', f'Tải video: đã bấm Download nhưng {timeout:.0f}s không thấy Muse tạo file')
             return ''
         except Exception as e:
             self._log('warn', f'Tải video qua menu Download lỗi: {e}')
