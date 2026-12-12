@@ -858,7 +858,7 @@ class MuseLane:
         self._log('info', f'⏳ Profile vừa khởi động — chờ thêm {delay:.0f}s cho trang Muse ổn định rồi mới gửi task')
         self.w._stop.wait(delay)
 
-    _RECOVER_RECENT_VIDEOS = 10     # số ô video mới nhất được soi lại trước mỗi lô
+    _RECOVER_RECENT_MEDIA = 10      # số ô media (ảnh + video) mới nhất được soi lại trước mỗi lô
 
     def _recover_for_batch(self, tasks: list) -> list:
         """Trước khi gửi: quét media Muse ĐÃ CÓ trên trang (vd video tạo xong nhưng trước đây bị báo nhầm
@@ -873,12 +873,12 @@ class MuseLane:
                 except Exception:
                     rf = None
             return bool(rf)
-        cands = [t for t in tasks if not has_result(t) and is_video_task(t)]
+        cands = [t for t in tasks if not has_result(t)]
         if not cands:
             return tasks
         try:
-            # Chỉ 10 ô VIDEO mới nhất trên trang (DOM theo thứ tự thời gian) — không quét cả lịch sử chat.
-            media = [m for m in self._media() if m.get('kind') == 'video'][-self._RECOVER_RECENT_VIDEOS:]
+            # Chỉ 10 ô media (ảnh lẫn video) mới nhất trên trang (DOM theo thứ tự thời gian) — không quét cả lịch sử chat.
+            media = self._media()[-self._RECOVER_RECENT_MEDIA:]
             media = [m for m in media if m['src'] not in self._seen]
         except Exception as e:
             self._log('warn', f'Quét video Muse có sẵn lỗi: {e}')
