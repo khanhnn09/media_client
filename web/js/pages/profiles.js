@@ -208,6 +208,17 @@ export function createProfilesPage(ctx) {
       st = badge('🚫  Đã tắt', 'red', 'Profile đang TẮT — không tự mở (auto-scale) và không bấm Start thủ công được. Sửa profile để bật lại.');
     } else st = badge(status, 'gray');
 
+    // Muse tắt vì hết giới hạn → đếm ngược tới lúc tự bật lại.
+    let resume = null;
+    if (p.museResumeAt) {
+      const left = Math.floor(p.museResumeAt - Date.now() / 1000);
+      const at = new Date(p.museResumeAt * 1000).toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' });
+      const txt = left > 0
+        ? `⏳ Tự bật lại sau ${Math.floor(left / 3600)}g ${String(Math.floor((left % 3600) / 60)).padStart(2, '0')}p`
+        : '⏳ Sắp tự bật lại';
+      resume = h('div', { style: { color: 'var(--orange, #d29922)', fontSize: '11px' }, title: `Muse báo hết giới hạn sử dụng — tự bật lại lúc ${at}` }, txt);
+    }
+
     const errTotal = parseInt(p.taskErrorCount, 10) || 0, consec = parseInt(p.consecutiveErrors, 10) || 0;
     const today = `Hôm nay: ✅ ${parseInt(p.tasks_done_today, 10) || 0}  ❌ ${parseInt(p.tasks_error_today, 10) || 0}`;
     let err;
@@ -216,7 +227,7 @@ export function createProfilesPage(ctx) {
       const tip = p.lastErrorAt ? `${fmtClock(p.lastErrorAt)} — ${last}` : last;
       err = badge(`${errTotal}${consec ? ` (${consec} liên tiếp)` : ''}`, consec > 0 ? 'red' : 'orange', tip ? `${tip}\n${today}` : today);
     } else err = badge('0', 'gray', today);
-    return h('div', { class: 'stack' }, h('div', null, st), h('div', null, err));
+    return h('div', { class: 'stack' }, h('div', null, st), resume, h('div', null, err));
   }
 
   function taskCell(p) {

@@ -465,8 +465,15 @@ def get_status():
         log.warning(f'[get_status] pm.list() failed: {e}')
         return jsonify({'profiles': [], 'active_workers': [], 'flow_server': FLOW_SERVER, 'error': str(e)})
     try:
+        from . import muse_resume
+        resume_at = muse_resume.pending()
+    except Exception:
+        resume_at = {}
+    try:
         for p in profiles:
             pid = p['id']
+            if str(pid) in resume_at:
+                p['museResumeAt'] = resume_at[str(pid)]
             p['worker_running'] = pid in _workers
             p['login_open']     = pid in _login_drivers
             p['debug_port']     = _chrome_debug_port(pid)
