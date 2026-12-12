@@ -858,6 +858,52 @@ class MuseLane:
         self._log('info', f'⏳ Profile vừa khởi động — chờ thêm {delay:.0f}s cho trang Muse ổn định rồi mới gửi task')
         self.w._stop.wait(delay)
 
+    _RECOVER_RECENT_VIDEOS = 10     # số ô video mới nhất được soi lại trước mỗi lô
+
+    def _recover_for_batch(self, tasks: list) -> list:
+        """Trước khi gửi: quét media Muse ĐÃ CÓ trên trang (vd video tạo xong nhưng trước đây bị báo nhầm
+        'sai loại'), ô nào khớp ĐÚNG `TASK_<id>` của task đang nhận thì tải về luôn, không gửi lại Muse.
+        Chỉ dùng mã TASK_<id> (mã CUE_xx trùng được giữa các project). Task đã có kết quả sẵn (người dùng
+        bấm Render lại để lấy bản MỚI) thì bỏ qua. Trả danh sách task còn phải gửi."""
+        def has_result(t):
+            rf = t.get('result_files')
+            if isinstance(rf, str):
+                try:
+                    rf = json.loads(rf)
+                except Exception:
+                    rf = None
+            return bool(rf)
+        cands = [t for t in tasks if not has_result(t) and is_video_task(t)]
+        if not cands:
+            return tasks
+        try:
+            # Chỉ 10 ô VIDEO mới nhất trên trang (DOM theo thứ tự thời gian) — không quét cả lịch sử chat.
+            media = [m for m in self._media() if m.get('kind') == 'video'][-self._RECOVER_RECENT_VIDEOS:]
+            media = [m for m in media if m['src'] not in self._seen]
+        except Exception as e:
+            self._log('warn', f'Quét video Muse có sẵn lỗi: {e}')
+            return tasks
+        if not media:
+            return tasks
+        # Bỏ mã đầu prompt (CUE_xx) để assign_media chỉ khớp theo task-<id>.
+        strict = [dict(t, prompt_text='', title='') for t in cands]
+        found = assign_media(strict, media)
+        if not found:
+            return tasks
+        self._log('info', f'♻ Thấy {len(found)} kết quả Muse đã tạo sẵn cho task trong lô — tải về, không gửi lại')
+        done = set()
+        for t in cands:
+            m = found.get(t['id'])
+            if not m:
+                continue
+            try:
+                self._finish(t, m)
+                self._seen.add(m['src'])
+                done.add(t['id'])
+            except Exception as e:
+                self._log('warn', f'Task #{t["id"]}: tải kết quả có sẵn lỗi ({e}) — gửi lại Muse')
+        return [t for t in tasks if t['id'] not in done]
+
     def _run_batch_inner(self, tasks: list):
         for t in tasks:
             try:
@@ -866,6 +912,9 @@ class MuseLane:
             except Exception:
                 pass
         self._cold_start_wait()
+        tasks = self._recover_for_batch(tasks)
+        if not tasks:
+            return
         baseline = {m['src'] for m in self._media()} | self._seen
         sent = []
         task_gap = max(0, float(self._settings().get('muse_task_gap_secs') or 0))
