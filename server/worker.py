@@ -7301,11 +7301,26 @@ class SeleniumFlowWorker:
         except Exception as e:
             self._log('error', f'Worker fatal: {e}')
         finally:
+            limited = bool(self._muse and getattr(self._muse, '_stop_triggered', False))
             if self._muse:
                 self._muse.stop()
             if self.driver:
+                if limited:
+                    # Worker hay ATTACH vào Chrome đang mở sẵn (debuggerAddress) — khi đó driver.quit() chỉ
+                    # ngắt chromedriver, cửa sổ Chrome vẫn còn. Hết giới hạn thì đóng hẳn trình duyệt.
+                    try:
+                        self.driver.execute_cdp_cmd('Browser.close', {})
+                        self._log('info', 'Đã đóng trình duyệt do Muse báo hết giới hạn sử dụng')
+                    except Exception as e:
+                        self._log('warn', f'Đóng trình duyệt lỗi: {e}')
                 try:
                     self.driver.quit()
+                except Exception:
+                    pass
+            if limited:
+                try:
+                    from .state import _login_drivers
+                    _login_drivers.pop(self.profile_id, None)
                 except Exception:
                     pass
             pm.set_status(self.profile_id, 'offline', clear_task=True, pid=None)

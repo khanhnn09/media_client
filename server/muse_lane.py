@@ -413,6 +413,61 @@ _DL_HOOK_JS = """(function(){
   URL.revokeObjectURL = function(u){ if (window.__museDlBlock) return; return rv.apply(this, arguments); };
   return true;
 })()"""
+# Chữ thông báo NGOÀI khung chat (banner/toast/hộp thoại/vùng ô nhập) — vd "Bạn đã đạt đến giới hạn sử dụng"
+# có thể không hiện thành tin trả lời gắn task. Bỏ khung chat ([role=log]) và thanh bên (lịch sử chat có tên
+# do prompt sinh ra) để không bắt nhầm chữ cũ.
+_PAGE_NOTICE_JS = """(function(){
+  var out = [];
+  function txt(e){ return (e && e.innerText || '').trim(); }
+  document.querySelectorAll('[role=alert],[role=status],[role=dialog],[role=alertdialog],[data-sonner-toast],[aria-live]')
+    .forEach(function(e){ if (!e.closest('[role=log]')) out.push(txt(e)); });
+  var ta = document.querySelector('textarea');
+  if (ta) {
+    var c = ta;
+    for (var i = 0; i < 6 && c.parentElement; i++) {
+      var p = c.parentElement;
+      if (p.querySelector('[role=log]') || p.querySelector('nav,aside')) break;
+      c = p;
+    }
+    out.push(txt(c));
+  } else {
+    var main = document.querySelector('main') || document.body;
+    var clone = main.cloneNode(true);
+    clone.querySelectorAll('[role=log],nav,aside').forEach(function(e){ e.remove(); });
+    out.push((clone.innerText || clone.textContent || '').trim().slice(0, 3000));
+  }
+  return out.filter(Boolean).join('\\n').slice(0, 5000);
+})()"""
+
+# Chữ chat có nhãn vai trò CHUẨN HOÁ, dựng theo thuộc tính `data-message-role` của từng tin (không phụ
+# thuộc nhãn hiển thị). Tin đã render dùng nhãn "Bạn:"/"Muse:", tin ảo hoá dùng "Tin nhắn của …:" —
+# trước đây chỉ nhận dạng được loại sau nên tách tin sai với các tin MỚI NHẤT.
+_CHAT_TEXT_JS = r"""(function(){
+  var items = document.querySelectorAll('[role=log] [data-message-item]');
+  if (!items.length) return (document.body && document.body.innerText) || '';
+  var LBL = /(^|\n)\s*(Tin nhắn của người dùng|Tin nhắn của Assistant|User message|Assistant message|Bạn|You|Muse)\s*:\s*/g;
+  var out = [];
+  items.forEach(function(m){
+    var role = m.getAttribute('data-message-role') === 'user' ? 'User message: ' : 'Assistant message: ';
+    var t = (m.innerText || '').replace(LBL, '$1').trim();
+    if (t) out.push(role + t);
+  });
+  return out.join('\n');
+})()"""
+
+# Các tin TRỢ LÝ nằm sau tin người dùng cuối cùng: [{id, text}]. Dùng để bắt thông báo hết giới hạn
+# ("Bạn đã đạt đến giới hạn sử dụng…" — tin của Muse kèm nút "Nâng cấp") kể cả khi không có task chờ.
+_TAIL_ASSISTANT_JS = r"""(function(){
+  var items = Array.from(document.querySelectorAll('[role=log] [data-message-item]'));
+  var out = [];
+  for (var i = items.length - 1; i >= 0; i--) {
+    var m = items[i];
+    if (m.getAttribute('data-message-role') === 'user') break;
+    out.unshift({id: m.getAttribute('data-message-id') || '', text: (m.innerText || '').trim().slice(0, 600)});
+  }
+  return out;
+})()"""
+
 _SCROLL_BOTTOM_JS = """(function(){
   var log = document.querySelector('[role=log]');
   var el = log; while (el && el.scrollHeight <= el.clientHeight + 4) el = el.parentElement;
@@ -610,7 +665,7 @@ class MuseLane:
 
     def _refusals(self, ids) -> dict:
         try:
-            text = self.tab.evaluate("document.body.innerText", timeout=30, await_promise=False) or ''
+            text = self.tab.evaluate(_CHAT_TEXT_JS, timeout=30, await_promise=False) or ''
         except Exception:
             return {}
         out = find_refusals(text, list(ids))
@@ -634,13 +689,48 @@ class MuseLane:
             return []
         return [k for k in (self._norm(str(x)).strip() for x in raw) if k]
 
+    # Cảnh báo sắp hết ("Bạn đã dùng được 91% giới hạn sử dụng…") KHÔNG phải hết lượt — bỏ câu đó trước
+    # khi dò từ khóa dừng, kẻo tắt profile sớm khi vẫn còn lượt.
+    _USAGE_WARN_RE = re.compile(r'[^.!?\n]*(?:đã\s+dùng\s+(?:được\s+)?|đã\s+sử\s+dụng\s+|used\s+)\d+\s*%[^.!?\n]*[.!?]?',
+                                re.I)
+
     def _stop_keyword_hit(self, text: str):
-        low = self._norm(text)
+        low = self._USAGE_WARN_RE.sub(' ', self._norm(text))
         return next((k for k in self._stop_keywords() if k in low), None)
+
+    def _check_page_notice(self) -> bool:
+        """Thông báo ngoài khung chat (banner giới hạn sử dụng, toast lỗi…) chứa từ khóa dừng → tắt
+        profile. Trả True nếu đã kích hoạt dừng."""
+        if getattr(self, '_stop_triggered', False):
+            return True
+        if not self._stop_keywords():
+            return False
+        try:
+            text = self.tab.evaluate(_PAGE_NOTICE_JS, timeout=20, await_promise=False) or ''
+            # Tin Muse cuối khung chat (sau tin người dùng cuối). Chỉ xét tin XUẤT HIỆN SAU khi làn khởi
+            # động: tin hết giới hạn CŨ còn nằm cuối chat (vd vừa tự bật lại sau khi reset lượt) không
+            # được làm dừng ngay — nếu vẫn hết lượt thật, Muse sẽ trả tin mới và lúc đó mới dừng.
+            tail = self.tab.evaluate(_TAIL_ASSISTANT_JS, timeout=20, await_promise=False) or []
+            known = self.__dict__.get('_tail_known')
+            if known is None:
+                self._tail_known = {m.get('id') for m in tail}
+            else:
+                fresh = [m.get('text') or '' for m in tail if m.get('id') not in known]
+                if fresh:
+                    text = (text + '\n' + '\n'.join(fresh)).strip()
+        except Exception:
+            return False
+        hit = self._stop_keyword_hit(text)
+        if not hit:
+            return False
+        line = next((ln for ln in text.splitlines() if hit in self._norm(ln)), text)[:300]
+        self._log('error', f'⛔ Muse hiện thông báo: "{line.strip()}"')
+        self._check_stop_keywords(text)
+        return True
 
     def _replies(self, ids) -> dict:
         try:
-            text = self.tab.evaluate("document.body.innerText", timeout=30, await_promise=False) or ''
+            text = self.tab.evaluate(_CHAT_TEXT_JS, timeout=30, await_promise=False) or ''
         except Exception:
             return {}
         return find_replies(text, list(ids))
@@ -822,6 +912,8 @@ class MuseLane:
                         self._log('warn', f'Quét kết quả sót lỗi: {e}')
                 if self._late:
                     self._poll_late()
+                if self._check_page_notice():
+                    break
                 tasks = self._heartbeat(running=len(self._late))
                 if not tasks:
                     stop.wait(POLL_INTERVAL)
@@ -1029,6 +1121,12 @@ class MuseLane:
             if time.time() - last_ka >= POLL_INTERVAL:
                 self._heartbeat(running=len(pending), keepalive_only=True)
                 last_ka = time.time()
+                if pending and self._check_page_notice():
+                    # Hết lượt: các task chưa có kết quả trả về draft kèm lý do, rồi dừng.
+                    for tid in list(pending):
+                        self._report_error(tid, 'Muse báo hết giới hạn sử dụng trước khi tạo xong')
+                    pending.clear()
+                    break
         for tid, m in results.items():
             task = next(t for t in sent if t['id'] == tid)
             try:
@@ -1173,16 +1271,31 @@ class MuseLane:
                 self._log('warn', f'Tải video: menu không có mục Download (thấy: {names})')
                 self._escape()
                 return ''
+            # Xoá các blob ghi được trước lúc bấm (vd avatar vẽ lại khi mở menu) — chỉ giữ file tạo sau cú bấm.
+            self.tab.evaluate('window.__museDl = []', timeout=10, await_promise=False)
             self._cdp_click(*item)
             end = time.time() + timeout
+            # Chỉ nhận ĐÚNG file Muse tải: ưu tiên thẻ <a download> (tên file = tên trong nhãn ô). Blob
+            # video/* chỉ là dự phòng và phải KHÁC blob của avatar linh vật Muse (video ~4s lặp lại,
+            # `video[data-hatch-avatar-layer]`) — avatar cũng tạo blob qua URL.createObjectURL khi vẽ lại.
+            fname = (media.get('label') or '').rsplit(' ', 1)[-1].strip().lower()
+            avatar_js = ("Array.from(document.querySelectorAll('video[data-hatch-avatar-layer]'))"
+                         ".map(function(v){return v.currentSrc||v.src||'';})")
+            blob_seen_at = None
             while time.time() < end:
                 got = self.tab.evaluate('window.__museDl', timeout=10, await_promise=False) or []
-                vid = next((g for g in got if (g.get('type') or '').startswith('video/')), None)
-                if vid:
-                    return vid['u']
-                anc = next((g for g in got if g.get('type') == 'anchor'), None)
+                anchors = [g for g in got if g.get('type') == 'anchor' and g.get('u')]
+                anc = next((g for g in anchors if fname and (g.get('name') or '').lower() == fname), None) \
+                    or next((g for g in anchors if (g.get('name') or '').lower().endswith('.mp4')), None)
                 if anc:
                     return anc['u']
+                avatars = set(self.tab.evaluate(avatar_js, timeout=10, await_promise=False) or [])
+                vids = [g for g in got if (g.get('type') or '').startswith('video/') and g.get('u') not in avatars]
+                if vids:
+                    # Chờ thêm chút cho thẻ <a download> (chắc chắn hơn); hết chờ thì lấy blob lớn nhất.
+                    blob_seen_at = blob_seen_at or time.time()
+                    if time.time() - blob_seen_at >= 3:
+                        return max(vids, key=lambda g: g.get('size') or 0)['u']
                 time.sleep(1)
             self._log('warn', f'Tải video: đã bấm Download nhưng {timeout:.0f}s không thấy Muse tạo file')
             return ''
