@@ -527,12 +527,19 @@ def _veo3_dispatcher_tick():
 
     settings = _fetch_global_settings()
     max_conc = max(1, int(settings.get('max_concurrent_veo3_profiles', 1) or 1))
+    # (2026-12-14) Muse có trần RIÊNG (max_concurrent_muse_profiles) — không chiếm slot VEO.
+    max_muse = max(1, int(settings.get('max_concurrent_muse_profiles', 1) or 1))
     running_veo3 = [pid for pid in _workers if pid in _desired_veo3]
-    slots_free = max_conc - len(running_veo3)
+    _is_muse = {}
+    for pid in running_veo3:
+        _rp = pm.get(pid)
+        _is_muse[pid] = bool(_rp and _rp.get('worker_mode') == 'muse')
+    slots_free = max_conc - sum(1 for pid in running_veo3 if not _is_muse[pid])
+    muse_slots_free = max_muse - sum(1 for pid in running_veo3 if _is_muse[pid])
 
     waiting_pids = [pid for pid in _desired_veo3
                     if pid not in _workers and pid not in _sleep_until_by_pid]
-    if slots_free <= 0 or not waiting_pids:
+    if (slots_free <= 0 and muse_slots_free <= 0) or not waiting_pids:
         return
 
     # 2026-07-21 (theo bug user báo "profile không liên quan tự start dù không
@@ -722,10 +729,11 @@ def _veo3_dispatcher_tick():
             break
         to_promote.append(profile)
         omni_budget -= 1
+    muse_promote = []
     for profile in muse_wait:
-        if len(to_promote) >= slots_free or muse_budget <= 0:
+        if len(muse_promote) >= muse_slots_free or muse_budget <= 0:
             break
-        to_promote.append(profile)
+        muse_promote.append(profile)
         muse_budget -= 1
     # combined_budget tính SAU KHI 2 nhóm trên đã lấy phần của mình — phần
     # CÒN LẠI mới là thứ 'all' được cạnh tranh, trừ thêm phần profile 'all'
@@ -739,7 +747,7 @@ def _veo3_dispatcher_tick():
         to_promote.append(profile)
         combined_budget -= 1
 
-    for profile in to_promote:
+    for profile in to_promote + muse_promote:
         pid = profile['id']
         err = _start_worker(profile)
         if err:

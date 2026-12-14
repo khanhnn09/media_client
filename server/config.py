@@ -78,6 +78,8 @@ _DEFAULT_SERVER_SETTINGS = {
     # sau khi user yêu cầu "giống VEO — có task thì tự bật, hết task thì tự tắt").
     # Xem dispatcher.py::_auto_scale_gemini_tick().
     'max_concurrent_gemini_profiles': 1,
+    # (2026-12-14) Số profile Muse mở cùng lúc — TÁCH khỏi max_concurrent_veo3_profiles.
+    'max_concurrent_muse_profiles': 1,
     # (2026-07-20) Khung giờ KHÔNG nhận task — theo yêu cầu user "thêm setting bật
     # khung giờ không nhận task". Khi bật, `dispatcher.py::_quiet_hours_tick()`
     # (chạy mỗi 10s cùng các tick khác) tự BẬT/TẮT Master switch (dùng lại nguyên

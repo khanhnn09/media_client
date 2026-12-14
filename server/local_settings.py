@@ -115,6 +115,12 @@ def _clamp(settings: dict) -> dict:
         except (TypeError, ValueError):
             s['max_concurrent_veo3_profiles'] = _DEFAULT_SERVER_SETTINGS['max_concurrent_veo3_profiles']
 
+    if 'max_concurrent_muse_profiles' in s:
+        try:
+            s['max_concurrent_muse_profiles'] = max(1, min(int(s['max_concurrent_muse_profiles']), 50))
+        except (TypeError, ValueError):
+            s['max_concurrent_muse_profiles'] = _DEFAULT_SERVER_SETTINGS['max_concurrent_muse_profiles']
+
     if 'max_concurrent_gemini_profiles' in s:
         try:
             s['max_concurrent_gemini_profiles'] = max(1, min(int(s['max_concurrent_gemini_profiles']), 50))
