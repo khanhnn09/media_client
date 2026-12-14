@@ -37,7 +37,8 @@ export function openModal({ title, icon = '', wide = false, body, footer = [], o
 export function confirmDialog(message, { title = 'Xác nhận', okText = 'Đồng ý', danger = false } = {}) {
   return new Promise((resolve) => {
     let m;
-    const done = (v) => { m.close(); resolve(v); };
+    // resolve TRƯỚC rồi mới đóng: close() gọi onClose → resolve(false); làm ngược lại thì nút OK bị hiểu là Hủy.
+    const done = (v) => { resolve(v); m.close(); };
     m = openModal({
       title, onClose: () => resolve(false),
       body: h('div', { class: 'form-pane', style: { whiteSpace: 'pre-wrap' } }, message),

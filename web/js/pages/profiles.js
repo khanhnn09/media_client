@@ -367,8 +367,13 @@ export function createProfilesPage(ctx) {
   }
   async function del(p) {
     if (!(await confirmDialog(`Xóa profile "${p.profile_name}"?\nDữ liệu Chrome sẽ giữ lại.`, { title: 'Xóa profile', danger: true, okText: 'Xóa' }))) return;
-    await api('DELETE', `/api/selenium/profiles/${p.id}`);
+    // Xoá phải dừng worker + đóng Chrome trước (có thể lâu hơn 15s mặc định) → cho 90s, và BÁO lỗi
+    // thay vì im lặng (trước đây lỗi/timeout bị nuốt → bấm xoá mà profile vẫn còn, không biết vì sao).
+    let r;
+    try { r = await api('DELETE', `/api/selenium/profiles/${p.id}`, null, { timeout: 90000 }); }
+    catch (e) { r = { error: e.name === 'AbortError' ? 'Quá 90 giây chưa xoá xong (đang chờ dừng worker/đóng Chrome)' : (e.message || String(e)) }; }
     ctx.refreshNow();
+    if (r && r.error) await alertDialog(`Không xoá được profile "${pname(p)}":\n${r.error}`, 'Xóa profile');
   }
   async function wipe(p) {
     const ok = await confirmDialog(
@@ -480,7 +485,7 @@ export function createProfilesPage(ctx) {
     for (const [pid, method, path, body] of calls) {
       const name = pname(byId.get(pid) || { id: pid });
       try {
-        const r = await api(method, path, body);
+        const r = await api(method, path, body, method === 'DELETE' ? { timeout: 90000 } : undefined);
         r && r.error ? errs.push(`${name}: ${r.error}`) : ok++;
       } catch (e) { errs.push(`${name}: ${e.message || e}`); }
     }
