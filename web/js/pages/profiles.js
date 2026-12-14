@@ -12,10 +12,23 @@ const ENGINE_BADGE = {
 const TASK_MODE_BADGE = {
   all: ['🖼️🎬 VEO3', 'blue'], image_only: ['🖼️ VEO3 · Ảnh', 'purple'], video_only: ['🎬 VEO3 · Video', 'orange'],
 };
+// Bộ lọc loại tài khoản. VEO = api/dom có bật VEO; Omni = api/dom có bật làn Omni (1 profile có thể thuộc cả 2).
+const KINDS = [['', 'Tất cả loại'], ['veo', '🎬 VEO (Flow)'], ['omni', '🎞 Omni (Vids)'], ['muse', '🎨 Muse'],
+  ['gemini', '✨ Gemini chat'], ['gemini_video', '🎬 Gemini Video'], ['gemini_image', '🖼 Gemini Ảnh'], ['chatgpt', '🤖 ChatGPT']];
+function matchKind(p, k) {
+  const wm = p.worker_mode || 'api';
+  if (k === 'veo' || k === 'omni') {
+    if (wm !== 'api' && wm !== 'dom') return false;
+    const omniOn = parseInt(p.omni_enabled || 0, 10) > 0;
+    const veoOn = !['0', 'False', 'false'].includes(String(p.veo_enabled ?? 1)) || !omniOn;
+    return k === 'veo' ? veoOn : omniOn;
+  }
+  return wm === k;
+}
 const NO_PROJECT_MODES = ['gemini', 'chatgpt', 'gemini_video', 'gemini_image', 'muse'];
 
 export function createProfilesPage(ctx) {
-  const state = { profiles: [], checked: new Set(), filter: '', lastSig: null, proxyDisp: {}, proxyAsked: new Set() };
+  const state = { profiles: [], checked: new Set(), filter: '', kind: localStorage.getItem('profilesKind') || '', lastSig: null, proxyDisp: {}, proxyAsked: new Set() };
 
   // ── Header ──
   const sub = h('div', { class: 'subtitle' }, 'Quản lý tài khoản Chrome cho Flow worker');
@@ -53,6 +66,17 @@ export function createProfilesPage(ctx) {
   const selLbl = h('span', { class: 'hint' });
   const btnBulk = h('button', { class: 'btn', disabled: true }, '⚙ Hành động cho profile đã chọn ▾');
   search.oninput = () => { state.filter = search.value.trim().toLowerCase(); render(true); };
+  // ── Bộ lọc loại tài khoản (nhớ theo trình duyệt) ──
+  const kindSel = h('select', { style: { maxWidth: '220px' }, title: 'Lọc theo loại tài khoản' });
+  kindSel.onchange = () => { state.kind = kindSel.value; localStorage.setItem('profilesKind', state.kind); render(true); };
+  function fillKinds() {
+    const cur = state.kind;
+    kindSel.replaceChildren(...KINDS.map(([k, label]) => {
+      const n = k ? state.profiles.filter((p) => matchKind(p, k)).length : state.profiles.length;
+      return h('option', { value: k }, `${label} (${n})`);
+    }));
+    kindSel.value = KINDS.some(([k]) => k === cur) ? cur : '';
+  }
   chkAll.onchange = () => {
     const ids = visible().map((p) => p.id);
     ids.forEach((id) => (chkAll.checked ? state.checked.add(id) : state.checked.delete(id)));
@@ -72,13 +96,15 @@ export function createProfilesPage(ctx) {
     pageHeader('Profiles', sub, [btnAuto, spin, btnRefresh, btnMany, btnAdd]),
     h('div', { class: 'stats' }, Object.values(S)),
     h('div', { class: 'row', style: { marginBottom: '14px', flexWrap: 'wrap' } },
-      search, h('label', { class: 'chk', style: { marginLeft: '8px' } }, chkAll, 'Chọn tất cả'), selLbl, btnBulk),
+      search, kindSel, h('label', { class: 'chk', style: { marginLeft: '8px' } }, chkAll, 'Chọn tất cả'), selLbl, btnBulk),
     table);
 
   // ── Dữ liệu ──
   function visible() {
-    if (!state.filter) return state.profiles;
-    return state.profiles.filter((p) =>
+    let list = state.profiles;
+    if (state.kind) list = list.filter((p) => matchKind(p, state.kind));
+    if (!state.filter) return list;
+    return list.filter((p) =>
       [p.profile_name, p.display_name, p.account_email].map((s) => s || '').join(' ').toLowerCase().includes(state.filter));
   }
 
@@ -114,9 +140,10 @@ export function createProfilesPage(ctx) {
   // ── Dựng bảng ──
   function render(force) {
     const ticking = state.profiles.some((p) => p.liveTaskId || p.status === 'sleeping');
-    const sig = JSON.stringify(state.profiles) + `|${ticking ? Math.floor(Date.now() / 10000) : 0}|${state.filter}|${[...state.checked].join(',')}|${Object.keys(state.proxyDisp).length}`;
+    const sig = JSON.stringify(state.profiles) + `|${ticking ? Math.floor(Date.now() / 10000) : 0}|${state.filter}|${state.kind}|${[...state.checked].join(',')}|${Object.keys(state.proxyDisp).length}`;
     if (!force && sig === state.lastSig) return;
     state.lastSig = sig;
+    fillKinds();
 
     const rows = visible();
     clear(tbody);
@@ -126,7 +153,7 @@ export function createProfilesPage(ctx) {
       emptyBox.textContent = 'Chưa có profile nào — bấm "+ Thêm profile" để bắt đầu.';
       emptyBox.style.display = ''; table.querySelector('table').style.display = 'none';
     } else if (!rows.length) {
-      emptyBox.textContent = `Không tìm thấy profile khớp "${state.filter}".`;
+      emptyBox.textContent = state.filter ? `Không tìm thấy profile khớp "${state.filter}".` : 'Không có profile nào thuộc loại này.';
       emptyBox.style.display = ''; table.querySelector('table').style.display = 'none';
     }
     rows.forEach((p) => tbody.append(row(p)));

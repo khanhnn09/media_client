@@ -7288,7 +7288,7 @@ class SeleniumFlowWorker:
                 self._log('error', 'Làn Muse không khởi động được — thoát worker')
                 return
             self._muse = lane
-            self._log('ok', 'Muse AI mode — sẵn sàng nhận task (không check đăng nhập — tự attach Chrome đang mở, bạn tự đăng nhập muse.ai trước)')
+            self._log('ok', 'Muse AI mode — sẵn sàng nhận task (chưa đăng nhập thì tự đăng nhập bằng email/mật khẩu/2FA đã lưu)')
             while not self._stop.is_set():
                 if not self._is_driver_alive():
                     self._log('warn', 'Browser đã đóng — thoát worker loop')

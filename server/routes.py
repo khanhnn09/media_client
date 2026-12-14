@@ -226,6 +226,13 @@ def clear_sleep_ep(pid):
     return jsonify({'ok': True})
 
 
+def _login_start_url(profile) -> str:
+    """Trang mở đầu của login browser: Muse vào thẳng muse.ai, còn lại theo project_url / Google."""
+    if profile.get('worker_mode') == 'muse':
+        return 'https://muse.ai/'
+    return profile.get('project_url') or 'https://accounts.google.com'
+
+
 @app.route('/api/selenium/profiles/<int:pid>/open', methods=['POST'])
 def open_browser(pid):
     """Mở Chrome với profile này để đăng nhập Google — không chạy task."""
@@ -276,7 +283,7 @@ def open_browser(pid):
             driver = open_cloak_driver(profile, port, detach=True, load_extensions=True,
                                        log_fn=lambda lv, m: _profile_log(pid, lv, m))
             _login_drivers[pid] = driver
-            url = profile.get('project_url') or 'https://accounts.google.com'
+            url = _login_start_url(profile)
             driver.get(url)
             _profile_log(pid, 'info', f'Login browser (CloakBrowser) opened → {url} (port={port})')
             try:
@@ -310,7 +317,7 @@ def open_browser(pid):
         driver = webdriver.Chrome(service=_make_service(chrome_binary=portable_exe), options=opts)
         _login_drivers[pid] = driver
 
-        url = profile.get('project_url') or 'https://accounts.google.com'
+        url = _login_start_url(profile)
         driver.get(url)
         _profile_log(pid, 'info', f'Login browser opened → {url} (port={port}, detach=True)')
 

@@ -954,10 +954,29 @@ class MuseLane:
                     if st.get('ready'):
                         break
             if not st.get('ready'):
+                # Chưa đăng nhập → tự đăng nhập bằng email/mật khẩu/2FA đã lưu (server/muse_login.py).
+                from .muse_login import MuseLogin
+                ml = MuseLogin(self.tab, self.w.profile, self._log)
+                if ml.state() != 'app' and ml.ensure_logged_in():
+                    self._onboard_done = False
+                    for _ in range(10):
+                        time.sleep(1.5)
+                        st = self._state()
+                        if st.get('ready'):
+                            break
+            if not st.get('ready'):
                 self._log('warn', 'Chưa thấy ô chat Muse — chưa đăng nhập muse.ai trong profile này '
                                   'hoặc trang lỗi; chờ đăng nhập/nạp lại')
                 self.need_login = bool(st.get('login')) or True
                 return False
+            from .muse_login import MuseLogin
+            ml = MuseLogin(self.tab, self.w.profile, self._log)
+            if not getattr(self, '_onboard_done', False):
+                # Màn hình chào lần đầu: popup quảng cáo + câu hỏi đặt tên cho Muse.
+                self._onboard_done = True
+                ml.dismiss_onboarding()
+            else:
+                ml.dismiss_popups()          # popup (vd "Connect to shop") có thể hiện muộn
             try:
                 self.tab.send('Page.bringToFront', timeout=10)
             except Exception:
