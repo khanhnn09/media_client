@@ -36,7 +36,8 @@ def _start_worker(profile: dict):
     # ở ĐÂY (điểm chốt DUY NHẤT thực sự mở Chrome, dùng chung bởi cả gemini
     # manual-start lẫn veo3 dispatcher-tick-promote) đảm bảo Chrome không bao
     # giờ mở cho 1 profile đã tắt, bất kể qua đường nào.
-    if not profile.get('enabled', 1):
+    from .state import _muse_rescan_pids
+    if not profile.get('enabled', 1) and pid not in _muse_rescan_pids:
         return 'profile_disabled'
     # worker_mode='gemini'/'chatgpt'/'gemini_video'/'gemini_image' không cần
     # project_url (Flow project) — chỉ dùng gemini.google.com/chatgpt.com
@@ -407,6 +408,9 @@ def _worker_busy(w) -> bool:
     if (w._current_task is not None or getattr(w, '_upscale_busy', False)
             or getattr(w, '_batch_active', False)):
         return True
+    from .state import _muse_rescan_pids
+    if getattr(w, 'profile_id', None) in _muse_rescan_pids:
+        return True                  # đang quét lại task Muse gần nhất — không đóng giữa chừng
     for name in ('_omni', '_muse'):
         lane = getattr(w, name, None)
         if lane and lane.busy:

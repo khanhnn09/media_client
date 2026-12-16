@@ -314,17 +314,30 @@ _MEDIA_JS = """(function(){
   // "Mở hình ảnh đã tạo …"/"Open generated image …" — nhận cả hai, phân loại theo thẻ con.
   var LAB = /^(Mở |Open |View |Xem )|image|hình ảnh|video/i;
   // Muse cắt tên file ở ~30 ký tự đầu prompt nên mã TASK_/CUE_ có thể KHÔNG nằm trong nhãn.
-  // Tin nhắn Muse ngay trước ô media ("Video CUE_074 … đã hoàn thành") thì luôn nhắc mã → lấy làm ngữ cảnh.
+  // Ngữ cảnh = tin prompt người dùng liền trước ô media (xem ctxOf).
   var CODE = /TASK_\\d+/;
+  function roleOf(p){
+    var r = p.getAttribute && p.getAttribute('data-message-role');
+    if (!r && p.querySelector) { var q = p.querySelector('[data-message-role]'); r = q ? q.getAttribute('data-message-role') : ''; }
+    if (r) return r;
+    return /^\\s*(Bạn|You|Tin nhắn của người dùng|User message)\\s*:/i.test(p.innerText || '') ? 'user' : 'assistant';
+  }
+  // (2026-12-16) Muse trả theo thứ tự: tin prompt của người dùng → ô media → "TASK_x created successfully.".
+  // Ngữ cảnh ĐÚNG của ô media là TIN PROMPT liền trước (chứa TASK_<id> của chính nó). Tin trợ lý đứng trước
+  // đó thuộc lượt TRƯỚC ("TASK_<id trước> created successfully", hoặc ô media trước) → gặp là dừng, nếu không
+  // video bị gán sang task trước (task thật mất kết quả → hết giờ → về draft).
   function ctxOf(el){
     var log = el.closest('[role=log]');
     var msg = el;
     while (log && msg.parentElement && msg.parentElement !== log) msg = msg.parentElement;
     if (!log || msg.parentElement !== log) return '';
     var p = msg.previousElementSibling, n = 0;
-    while (p && n < 3) {
+    while (p && n < 4) {
       var t = (p.innerText || '');
-      if (!/^\\s*(Bạn|You|Tin nhắn của người dùng|User message)\\s*:/i.test(t) && CODE.test(t)) return t.slice(0, 400);
+      if (roleOf(p) === 'user') return CODE.test(t) ? t.slice(0, 400) : '';
+      if (p.querySelector('[data-hatch-video-wrapper],img[src^="blob:"]')
+          || /created successfully|error creating|tạo thành công|đã tạo xong/i.test(t)) return '';
+      if (CODE.test(t)) return t.slice(0, 400);
       p = p.previousElementSibling; n++;
     }
     return '';
@@ -472,6 +485,12 @@ _SCROLL_BOTTOM_JS = """(function(){
   var log = document.querySelector('[role=log]');
   var el = log; while (el && el.scrollHeight <= el.clientHeight + 4) el = el.parentElement;
   (el || document.scrollingElement).scrollTop = 1e9; return true;})()"""
+
+# Khung chat Muse cuộn kiểu column-reverse: scrollTop 0 = cuối, âm = lên trên.
+_SCROLLER_JS = ("var log=document.querySelector('[role=log]');var el=log;"
+                "while(el&&el.scrollHeight<=el.clientHeight+4)el=el.parentElement;el=el||document.scrollingElement;")
+_SCROLL_POS_JS = "(function(v){" + _SCROLLER_JS + "if(v!==null)el.scrollTop=v;return [el.scrollTop,el.scrollHeight];})(%s)"
+_SCROLL_UP_JS = "(function(){" + _SCROLLER_JS + "el.scrollTop=el.scrollTop-0.8*el.clientHeight;return el.scrollTop;})()"
 
 _FOCUS_JS ="(function(){var t=document.querySelector('textarea'); if(!t) return false; t.focus(); return true;})()"
 _CLEAR_JS = ("(function(){var t=document.querySelector('textarea'); if(!t) return false;"
@@ -904,6 +923,18 @@ class MuseLane:
                     self._heartbeat(keepalive_only=True)
                     stop.wait(POLL_INTERVAL)
                     continue
+                from .state import _muse_rescan_pids
+                if self.profile_id in _muse_rescan_pids:
+                    try:
+                        from .state import _muse_rescan_count
+                        self.rescan_recent(int(_muse_rescan_count.get(self.profile_id, 30)))
+                    except Exception as e:
+                        self._log('error', f'Quét lại task gần nhất lỗi: {e}')
+                    finally:
+                        _muse_rescan_pids.discard(self.profile_id)
+                    self._close_browser = True
+                    self._log('info', 'Quét lại xong — tắt profile')
+                    break
                 if self._recover_due:
                     self._recover_due = False
                     try:
@@ -1259,30 +1290,39 @@ class MuseLane:
         try:
             self.tab.evaluate(_DL_HOOK_JS, timeout=10, await_promise=False)
             self.tab.evaluate('window.__museDlBlock = true', timeout=10, await_promise=False)
-            pos = self.tab.evaluate(
-                "(function(){" + msg + "var m=Array.from(msg.querySelectorAll("
+            btn_js = ("(function(){" + msg + "var m=Array.from(msg.querySelectorAll("
                 "'button[data-pel-click=\"chat_message_overflow_open\"],button[aria-label=\"More options\"],"
                 "button[aria-label=\"Tùy chọn khác\"],button[aria-label=\"Thêm tùy chọn\"],"
-                "button[aria-haspopup=\"menu\"]')).find(function(e){var r=e.getBoundingClientRect();"
-                "return r.width>0&&r.height>0;});"
-                "if(!m) return null; m.scrollIntoView({block:'center'}); var q=m.getBoundingClientRect();"
-                "return [q.x+q.width/2, q.y+q.height/2];})()", timeout=10, await_promise=False)
-            if not pos:
-                self._log('warn', 'Tải video: không thấy nút "More options" của tin nhắn chứa video')
-                return ''
-            time.sleep(0.4)
-            self._cdp_click(*pos)
+                "button[aria-label=\"Lựa chọn khác\"],button[aria-haspopup=\"menu\"]')).find(function(e){"
+                "var r=e.getBoundingClientRect();return r.width>0&&r.height>0;});"
+                "if(!m) return null; %s var q=m.getBoundingClientRect();"
+                "return [q.x+q.width/2, q.y+q.height/2];})()")
+            # Mục tải: data-pel-click="media_download" (chữ hiện "Save"/"Download"/"Lưu"/"Tải xuống").
+            item_js = ("(function(){var x=document.querySelector('[role=menuitem][data-pel-click=\"media_download\"]')"
+                       "||Array.from(document.querySelectorAll('[role=menuitem]')).find(function(e){"
+                       "return /^\\s*(download|save|tải xuống|tải về|lưu)\\s*$/i.test((e.innerText||'').normalize('NFC'));});"
+                       "if(!x) return null; var q=x.getBoundingClientRect(); return [q.x+q.width/2, q.y+q.height/2];})()")
             item = None
-            for _ in range(10):
-                time.sleep(0.4)
-                item = self.tab.evaluate(
-                    "(function(){var x=document.querySelector('[role=menuitem][data-pel-click=\"media_download\"]')"
-                    "||Array.from(document.querySelectorAll('[role=menuitem]')).find(function(e){"
-                    "return /^\\s*(download|tải xuống|tải về)\\s*$/i.test((e.innerText||'').normalize('NFC'));});"
-                    "if(!x) return null; var q=x.getBoundingClientRect(); return [q.x+q.width/2, q.y+q.height/2];})()",
-                    timeout=10, await_promise=False)
+            for attempt in range(3):
+                # Cuộn tới nút rồi ĐO LẠI sau khi layout ổn định (ô media nạp xong làm danh sách xê dịch;
+                # bấm theo toạ độ đo ngay sau khi cuộn hay trượt → menu không mở).
+                if not self.tab.evaluate(btn_js % "m.scrollIntoView({block:'center'});", timeout=10,
+                                         await_promise=False):
+                    self._log('warn', 'Tải video: không thấy nút "More options" của tin nhắn chứa video')
+                    return ''
+                time.sleep(0.8)
+                pos = self.tab.evaluate(btn_js % "", timeout=10, await_promise=False)
+                if not pos:
+                    continue
+                self._cdp_click(*pos)
+                for _ in range(6):
+                    time.sleep(0.4)
+                    item = self.tab.evaluate(item_js, timeout=10, await_promise=False)
+                    if item:
+                        break
                 if item:
                     break
+                self._escape()
             if not item:
                 names = self.tab.evaluate("Array.from(document.querySelectorAll('[role=menuitem]'))"
                                           ".map(function(e){return (e.innerText||'').trim();})",
@@ -1364,6 +1404,59 @@ class MuseLane:
                     return src
                 time.sleep(0.5)
         return ''
+
+    def rescan_recent(self, count: int = 30):
+        """(2026-12-16) Quét lại `count` task gần nhất trong khung chat Muse: cuộn từ cuối lên, mỗi ô media
+        gán theo TASK_<id> của tin prompt ngay trước nó; task nào server CHƯA có kết quả thì tải về. Khung chat
+        ảo hoá (chỉ render phần đang nhìn thấy) nên phải cuộn từng đoạn và xử lý ô nào đang hiện."""
+        self._log('info', f'🔁 Quét lại {count} task gần nhất trên Muse…')
+        self._wait_media_loaded()
+        seen: dict = {}            # tid → kết quả ('có sẵn' | 'tải xong' | 'lỗi …')
+        got = 0
+        same = 0
+        while not self._stopped() and len(seen) < count:
+            for m in (self._media() or []):
+                if len(seen) >= count:
+                    break
+                ids = re.findall(r'TASK_(\d+)', m.get('ctx') or '') or \
+                    re.findall(r'(?<![a-z0-9])task-(\d+)(?![a-z0-9])', (m.get('label') or '').lower())
+                if len(set(ids)) != 1 or ids[0] in seen:
+                    continue
+                tid = ids[0]
+                try:
+                    r = req_lib.get(f'{FLOW_SERVER}/api/media/task/{tid}/status', timeout=15).json()
+                except Exception as e:
+                    seen[tid] = f'lỗi đọc trạng thái: {e}'
+                    continue
+                if not r.get('success', True) or r.get('status') is None:
+                    seen[tid] = 'không có trên server'
+                    continue
+                if r.get('hasResult'):
+                    seen[tid] = 'có sẵn'
+                    continue
+                pos = self.tab.evaluate(_SCROLL_POS_JS % 'null', timeout=10, await_promise=False)
+                task = {'id': int(tid), 'mode': 'textToVideo' if m.get('kind') == 'video' else 'textToImage'}
+                try:
+                    self._finish(task, m)
+                    seen[tid] = 'tải xong'
+                    got += 1
+                except Exception as e:
+                    seen[tid] = f'lỗi: {e}'
+                    self._log('warn', f'Quét lại: task #{tid} tải lỗi: {e}')
+                if pos is not None:      # _finish cuộn tới ô media — trả lại chỗ đang quét
+                    self.tab.evaluate(_SCROLL_POS_JS % pos[0], timeout=10, await_promise=False)
+                    time.sleep(0.8)
+            before = self.tab.evaluate(_SCROLL_POS_JS % 'null', timeout=10, await_promise=False)
+            self.tab.evaluate(_SCROLL_UP_JS, timeout=10, await_promise=False)
+            time.sleep(1.2)
+            after = self.tab.evaluate(_SCROLL_POS_JS % 'null', timeout=10, await_promise=False)
+            same = same + 1 if before == after else 0
+            if same >= 3:
+                break                     # đã lên tới đầu cuộc trò chuyện
+        have = sum(1 for v in seen.values() if v == 'có sẵn')
+        bad = {k: v for k, v in seen.items() if v not in ('có sẵn', 'tải xong')}
+        self._log('ok', f'🔁 Quét lại xong {len(seen)} task: tải thêm {got}, đã có sẵn {have}'
+                  + (f', lỗi/bỏ qua {len(bad)}: ' + '; '.join(f'#{k} {v}' for k, v in list(bad.items())[:10]) if bad else ''))
 
     def _finish(self, task: dict, media: dict):
         tid = task['id']

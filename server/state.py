@@ -99,3 +99,8 @@ _quiet_hours_active = False
 # heartbeat của chính worker để nó kịp tự cập nhật status nếu THẬT SỰ có việc).
 _gemini_idle_since: dict = {}
 _GEMINI_CLOSE_GRACE_SECS = 20
+
+# (2026-12-16) Profile Muse đang chạy chế độ "quét lại N task gần nhất rồi tắt" — dispatcher không đóng
+# giữa chừng, _start_worker cho mở kể cả profile đang tắt (enabled=0). Xoá khi quét xong.
+_muse_rescan_pids: set = set()
+_muse_rescan_count: dict = {}   # pid → số task cần quét lại

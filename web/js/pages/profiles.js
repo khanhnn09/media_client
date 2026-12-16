@@ -254,7 +254,8 @@ export function createProfilesPage(ctx) {
       const tip = p.lastErrorAt ? `${fmtClock(p.lastErrorAt)} — ${last}` : last;
       err = badge(`${errTotal}${consec ? ` (${consec} liên tiếp)` : ''}`, consec > 0 ? 'red' : 'orange', tip ? `${tip}\n${today}` : today);
     } else err = badge('0', 'gray', today);
-    return h('div', { class: 'stack' }, h('div', null, st), resume, h('div', null, err));
+    const rescan = p.museRescan ? h('div', { style: { color: 'var(--blue, #58a6ff)', fontSize: '11px' } }, '🔁 Đang quét lại task gần nhất') : null;
+    return h('div', { class: 'stack' }, h('div', null, st), resume, rescan, h('div', null, err));
   }
 
   function taskCell(p) {
@@ -315,6 +316,9 @@ export function createProfilesPage(ctx) {
       { label: '✏  Sửa profile', onClick: () => edit(p) },
       { label: '📋  Sao chép profile (chỉ thông số cài đặt)', onClick: () => clone(p) },
       { label: '📄  Copy text — định dạng thêm nhiều', onClick: () => copyProfilesAsText([p]) },
+      ...(p.worker_mode === 'muse' ? [{ label: '🔁  Quét lại 30 task gần nhất rồi tắt', disabled: !!p.museRescan,
+        title: p.museRescan ? 'Đang quét lại' : 'Mở profile, tải các video/ảnh Muse đã tạo mà server chưa có (30 task gần nhất), xong thì đóng trình duyệt',
+        onClick: () => museRescan(p) }] : []),
       { label: '⏰  Xóa thời gian ngủ (đánh thức ngay)', disabled: !asleep, title: asleep ? '' : 'Profile không ở trạng thái ngủ', onClick: () => act(id, 'clear_sleep') },
       '-',
       { label: '🧹  Làm mới profile (xóa sạch — về trắng)', disabled: running || loginOpen,
@@ -325,6 +329,14 @@ export function createProfilesPage(ctx) {
   }
 
   // ── Hành động ──
+  async function museRescan(p) {
+    if (!(await confirmDialog(`Mở profile "${pname(p)}", quét lại 30 task gần nhất trên Muse (tải các kết quả server chưa có), xong thì tắt profile?`,
+      { title: 'Quét lại task Muse', okText: 'Quét lại' }))) return;
+    if (await chk(await api('POST', `/api/selenium/profiles/${p.id}/muse_rescan`, { count: 30 }))) return;
+    toast(`Đang quét lại 30 task gần nhất của "${pname(p)}" — xem tiến độ ở Logs`);
+    ctx.refreshNow();
+  }
+
   const pname = (p) => p.display_name || p.profile_name || `#${p.id}`;
 
   // Trả true nếu response là lỗi (đã báo người dùng).

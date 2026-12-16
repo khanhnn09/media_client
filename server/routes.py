@@ -136,6 +136,31 @@ def clear_profile_data(pid):
 
 # ── Worker control ────────────────────────────────────────────────────────────
 
+@app.route('/api/selenium/profiles/<int:pid>/muse_rescan', methods=['POST'])
+def muse_rescan(pid):
+    """(2026-12-16) Profile Muse: mở (kể cả đang tắt), quét lại N task gần nhất trong khung chat — task nào
+    server chưa có kết quả thì tải về — xong thì đóng trình duyệt. Không nhận task mới trong lúc quét."""
+    from .state import _muse_rescan_pids, _muse_rescan_count
+    profile = pm.get(pid)
+    if not profile:
+        return jsonify({'error': 'not found'}), 404
+    if profile.get('worker_mode') != 'muse':
+        return jsonify({'error': 'chỉ dùng cho profile Muse'}), 400
+    try:
+        count = max(1, min(int((request.get_json(silent=True) or {}).get('count') or 30), 200))
+    except Exception:
+        count = 30
+    _muse_rescan_count[pid] = count
+    _muse_rescan_pids.add(pid)
+    if pid in _workers:
+        return jsonify({'ok': True, 'queued': True, 'count': count})   # làn đang chạy tự quét ở vòng kế tiếp
+    err = _start_worker(profile)
+    if err and err != 'already_running':
+        _muse_rescan_pids.discard(pid)
+        return jsonify({'error': err}), 400
+    return jsonify({'ok': True, 'count': count})
+
+
 @app.route('/api/selenium/profiles/<int:pid>/start', methods=['POST'])
 def start_worker(pid):
     if not _state._master_task_intake_enabled:
@@ -482,6 +507,7 @@ def get_status():
             if str(pid) in resume_at:
                 p['museResumeAt'] = resume_at[str(pid)]
             p['worker_running'] = pid in _workers
+            p['museRescan'] = pid in _state._muse_rescan_pids
             p['login_open']     = pid in _login_drivers
             p['debug_port']     = _chrome_debug_port(pid)
             if pid in _workers:
