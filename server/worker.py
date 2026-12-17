@@ -7311,9 +7311,13 @@ class SeleniumFlowWorker:
                     # ngắt chromedriver, cửa sổ Chrome vẫn còn. Hết giới hạn thì đóng hẳn trình duyệt.
                     try:
                         self.driver.execute_cdp_cmd('Browser.close', {})
-                        self._log('info', 'Đã đóng trình duyệt' + (' do Muse báo hết giới hạn sử dụng' if limited else ''))
+                        self._log('info', 'Đã đóng trình duyệt' + (' do Muse báo dừng (limit/lỗi vùng/proxy)' if limited else ''))
                     except Exception as e:
-                        self._log('warn', f'Đóng trình duyệt lỗi: {e}')
+                        # Chrome đã tự đóng/tách ngay khi Browser.close chạy → không phải lỗi thật.
+                        if any(k in str(e).lower() for k in ('target frame detached', 'disconnected', 'invalid session')):
+                            self._log('info', 'Đã đóng trình duyệt' + (' do Muse báo dừng' if limited else ''))
+                        else:
+                            self._log('warn', f'Đóng trình duyệt lỗi: {e}')
                 try:
                     self.driver.quit()
                 except Exception:

@@ -161,6 +161,56 @@ def muse_rescan(pid):
     return jsonify({'ok': True, 'count': count})
 
 
+@app.route('/api/selenium/profiles/<int:pid>/muse_cookie', methods=['POST'])
+def muse_cookie_set(pid):
+    """(2026-12-17) Đổi tài khoản Muse trên CÙNG profile bằng chuỗi cookie (server/muse_cookie.py).
+    Worker đang chạy → làn Muse tự nạp ở vòng kế tiếp (khi rảnh). Chrome mở sẵn (login browser) →
+    nạp ngay. Không có Chrome → lưu, nạp lúc profile chạy lần tới."""
+    from . import muse_cookie
+    profile = pm.get(pid)
+    if not profile:
+        return jsonify({'error': 'not found'}), 404
+    if profile.get('worker_mode') != 'muse':
+        return jsonify({'error': 'chỉ dùng cho profile Muse'}), 400
+    body = request.get_json(silent=True) or {}
+    raw = (body.get('cookie') or '').strip()
+    cookies, err = muse_cookie.validate(raw)
+    if err:
+        return jsonify({'error': err}), 400
+    muse_cookie.store(pid, raw)
+    names = [n for n, _ in cookies]
+    _profile_log(pid, 'info', f'🔑 Nhận cookie tài khoản Muse mới ({len(names)} cookie: {", ".join(names)})')
+    if body.get('enable', True):
+        try:
+            from . import muse_resume
+            muse_resume.cancel(pid)
+        except Exception:
+            pass
+        if not truthy_enabled(profile):
+            try:
+                pm.update(pid, enabled=1)
+            except Exception as e:
+                _profile_log(pid, 'warn', f'Bật lại profile lỗi: {e}')
+    if pid in _workers:
+        return jsonify({'ok': True, 'mode': 'worker', 'cookies': len(names)})
+    port = _chrome_debug_port(pid)
+    if _chrome_alive_on_port(port):
+        try:
+            res = muse_cookie.apply_on_port(port, cookies)
+            muse_cookie.mark_applied(pid)
+            _profile_log(pid, 'info', f'🔑 Đã nạp cookie vào Chrome đang mở: xoá {res["removed"]} cookie cũ, '
+                                      f'nạp {res["set"]}/{len(names)} cookie mới; dữ liệu trang đã xoá: {res.get("storage")}')
+            return jsonify({'ok': True, 'mode': 'browser', **res})
+        except Exception as e:
+            _profile_log(pid, 'warn', f'Nạp cookie vào Chrome đang mở lỗi: {e} — sẽ nạp lúc profile chạy')
+    return jsonify({'ok': True, 'mode': 'pending', 'cookies': len(names)})
+
+
+def truthy_enabled(profile) -> bool:
+    v = profile.get('enabled', 1)
+    return str(v).strip().lower() not in ('0', 'false', '', 'none')
+
+
 @app.route('/api/selenium/profiles/<int:pid>/start', methods=['POST'])
 def start_worker(pid):
     if not _state._master_task_intake_enabled:
@@ -508,6 +558,12 @@ def get_status():
                 p['museResumeAt'] = resume_at[str(pid)]
             p['worker_running'] = pid in _workers
             p['museRescan'] = pid in _state._muse_rescan_pids
+            if p.get('worker_mode') == 'muse':
+                try:
+                    from . import muse_cookie
+                    p['museCookie'] = muse_cookie.info(pid)
+                except Exception:
+                    pass
             p['login_open']     = pid in _login_drivers
             p['debug_port']     = _chrome_debug_port(pid)
             if pid in _workers:

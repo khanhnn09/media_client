@@ -32,3 +32,5 @@ tests/_omni_capture/
 local_profile_flags.json
 local_profile_flags.tmp
 cloak_fp_epoch.json
+muse_cookies.json
+muse_cookies.tmp

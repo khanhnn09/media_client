@@ -254,8 +254,9 @@ export function createProfilesPage(ctx) {
       const tip = p.lastErrorAt ? `${fmtClock(p.lastErrorAt)} — ${last}` : last;
       err = badge(`${errTotal}${consec ? ` (${consec} liên tiếp)` : ''}`, consec > 0 ? 'red' : 'orange', tip ? `${tip}\n${today}` : today);
     } else err = badge('0', 'gray', today);
+    const ckPend = p.museCookie && p.museCookie.pending ? h('div', { style: { color: 'var(--yellow, #d29922)', fontSize: '11px' } }, '🔑 Chờ đổi tài khoản bằng cookie') : null;
     const rescan = p.museRescan ? h('div', { style: { color: 'var(--blue, #58a6ff)', fontSize: '11px' } }, '🔁 Đang quét lại task gần nhất') : null;
-    return h('div', { class: 'stack' }, h('div', null, st), resume, rescan, h('div', null, err));
+    return h('div', { class: 'stack' }, h('div', null, st), resume, rescan, ckPend, h('div', null, err));
   }
 
   function taskCell(p) {
@@ -319,6 +320,9 @@ export function createProfilesPage(ctx) {
       ...(p.worker_mode === 'muse' ? [{ label: '🔁  Quét lại 30 task gần nhất rồi tắt', disabled: !!p.museRescan,
         title: p.museRescan ? 'Đang quét lại' : 'Mở profile, tải các video/ảnh Muse đã tạo mà server chưa có (30 task gần nhất), xong thì đóng trình duyệt',
         onClick: () => museRescan(p) }] : []),
+      ...(p.worker_mode === 'muse' ? [{ label: '🔑  Đổi tài khoản bằng cookie',
+        title: 'Dán chuỗi cookie (hatch_sess=...; datr=...) của tài khoản Muse khác — profile chạy tài khoản đó, giữ nguyên proxy/vân tay',
+        onClick: () => museCookie(p) }] : []),
       { label: '⏰  Xóa thời gian ngủ (đánh thức ngay)', disabled: !asleep, title: asleep ? '' : 'Profile không ở trạng thái ngủ', onClick: () => act(id, 'clear_sleep') },
       '-',
       { label: '🧹  Làm mới profile (xóa sạch — về trắng)', disabled: running || loginOpen,
@@ -335,6 +339,37 @@ export function createProfilesPage(ctx) {
     if (await chk(await api('POST', `/api/selenium/profiles/${p.id}/muse_rescan`, { count: 30 }))) return;
     toast(`Đang quét lại 30 task gần nhất của "${pname(p)}" — xem tiến độ ở Logs`);
     ctx.refreshNow();
+  }
+
+  function museCookie(p) {
+    const ta = h('textarea', { rows: 8, style: { width: '100%', fontFamily: 'monospace', fontSize: '12px' },
+      placeholder: 'hatch_sess=...; datr=...; hatch_native_auth_device=...; __Host-hatch_one_tap=...' });
+    const en = h('input', { type: 'checkbox', checked: true });
+    const m = openModal({
+      title: 'Đổi tài khoản Muse bằng cookie', icon: '🔑', wide: true, sub: pname(p),
+      body: h('div', { class: 'form-pane' },
+        h('div', { style: { marginBottom: '8px', fontSize: '12px', opacity: .8 } },
+          'Copy toàn bộ cookie của muse.ai từ trình duyệt đã đăng nhập tài khoản khác (bắt buộc có hatch_sess). ',
+          'Tool xoá cookie + dữ liệu muse.ai cũ rồi nạp cookie này. Profile đang chạy sẽ đổi khi xong các task đang chờ; ',
+          'chưa chạy thì đổi lúc chạy lần tới.'),
+        ta,
+        h('label', { style: { display: 'flex', gap: '6px', marginTop: '8px', alignItems: 'center' } }, en,
+          'Bật lại profile (huỷ hẹn giờ tự bật lại do hết giới hạn)')),
+      footer: [
+        h('button', { class: 'btn', onclick: () => m.close() }, 'Hủy'),
+        h('button', { class: 'btn primary', onclick: async () => {
+          const cookie = ta.value.trim();
+          if (!cookie) return toast('Chưa dán cookie', 'err');
+          const r = await api('POST', `/api/selenium/profiles/${p.id}/muse_cookie`, { cookie, enable: en.checked });
+          if (await chk(r)) return;
+          m.close();
+          toast(r.mode === 'browser' ? `Đã nạp cookie vào Chrome đang mở (${r.set} cookie)`
+            : r.mode === 'worker' ? 'Đã nhận cookie — profile tự đổi tài khoản khi xong các task đang chờ'
+            : 'Đã lưu cookie — đổi tài khoản lúc profile chạy lần tới');
+          ctx.refreshNow();
+        } }, 'Đổi tài khoản'),
+      ],
+    });
   }
 
   const pname = (p) => p.display_name || p.profile_name || `#${p.id}`;

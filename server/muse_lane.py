@@ -35,6 +35,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -322,10 +323,11 @@ _MEDIA_JS = """(function(){
     if (r) return r;
     return /^\\s*(Bạn|You|Tin nhắn của người dùng|User message)\\s*:/i.test(p.innerText || '') ? 'user' : 'assistant';
   }
-  // (2026-12-16) Muse trả theo thứ tự: tin prompt của người dùng → ô media → "TASK_x created successfully.".
-  // Ngữ cảnh ĐÚNG của ô media là TIN PROMPT liền trước (chứa TASK_<id> của chính nó). Tin trợ lý đứng trước
-  // đó thuộc lượt TRƯỚC ("TASK_<id trước> created successfully", hoặc ô media trước) → gặp là dừng, nếu không
-  // video bị gán sang task trước (task thật mất kết quả → hết giờ → về draft).
+  // (2026-12-17) Muse trả 1 trong 2 kiểu:
+  //   (a) tin prompt người dùng → ô media → "TASK_x created successfully."
+  //   (b) "TASK_x created successfully." → ô media (đã gặp thật trên lô 2 video 2026-12-17)
+  // Đi ngược từ ô media: gặp tin người dùng hoặc tin trợ lý chứa TASK_<id> (kể cả "created successfully")
+  // đứng ngay trước ô media thì lấy; chỉ dừng khi chạm ô media trước đó hoặc tin báo lỗi.
   function ctxOf(el){
     var log = el.closest('[role=log]');
     var msg = el;
@@ -336,14 +338,15 @@ _MEDIA_JS = """(function(){
       var t = (p.innerText || '');
       if (roleOf(p) === 'user') return CODE.test(t) ? t.slice(0, 400) : '';
       if (p.querySelector('[data-hatch-video-wrapper],img[src^="blob:"]')
-          || /created successfully|error creating|tạo thành công|đã tạo xong/i.test(t)) return '';
+          || /error creating/i.test(t)) return '';
       if (CODE.test(t)) return t.slice(0, 400);
       p = p.previousElementSibling; n++;
     }
     return '';
   }
-  // Tin báo SAU ô media: "TASK_<id> created successfully." (do hậu tố prompt yêu cầu). Dừng khi gặp tin
-  // người dùng kế tiếp để không lấy nhầm tin của task sau.
+  // Tin báo SAU ô media: "TASK_<id> created successfully.". Dừng khi gặp tin người dùng kế tiếp, ô media
+  // kế tiếp, HOẶC tin trợ lý mà ngay sau nó lại là 1 ô media khác (khi đó tin ấy là tiêu đề của ô media sau,
+  // không phải của ô này — đã gặp thật 2026-12-17: Video 1 có after="TASK_2 created successfully.").
   function afterOf(el){
     var log = el.closest('[role=log]');
     var msg = el;
@@ -353,7 +356,12 @@ _MEDIA_JS = """(function(){
     while (p && n < 3) {
       var t = (p.innerText || '');
       if (/^\\s*(Bạn|You|Tin nhắn của người dùng|User message)\\s*:/i.test(t)) return '';
-      if (/TASK_\\d+/.test(t)) return t.slice(0, 200);
+      if (p.querySelector('[data-hatch-video-wrapper],img[src^="blob:"]')) return '';
+      if (/TASK_\\d+/.test(t)) {
+        var nx = p.nextElementSibling;
+        if (nx && nx.querySelector && nx.querySelector('[data-hatch-video-wrapper],img[src^="blob:"]')) return '';
+        return t.slice(0, 200);
+      }
       p = p.nextElementSibling; n++;
     }
     return '';
@@ -405,25 +413,45 @@ _MEDIA_LOAD_JS = """(function(){
   });
   return {n: cells.length, pending: pending};
 })()"""
-# Bắt file Muse tạo khi bấm "Download": ghi lại blob (URL.createObjectURL) và CHẶN thẻ <a download> lưu
-# file xuống ổ đĩa (chỉ cần dữ liệu). Cài lặp lại vô hại; reset danh sách mỗi lần.
+# Bắt file Muse tạo khi bấm "Download": ghi lại blob (URL.createObjectURL) + thẻ <a download> và bắt lỗi
+# console (`Failed to download video` / `over Noise`) để fail-fast thay vì chờ 90s vô ích.
+# Khi `window.__museDlBlock = true` (chế độ đọc blob qua CDP): chặn tải xuống đĩa & giữ blob không cho revoke.
+# Khi `window.__museDlBlock = false` (chế độ tải thẳng ra đĩa qua CDP setDownloadBehavior): cho Chrome ghi thẳng
+# file MP4 ra thư mục tạm (< 50ms, không phải mã hoá base64 15-30MB qua WebSocket CDP).
 _DL_HOOK_JS = """(function(){
   window.__museDl = [];
-  if (window.__museDlHook2) return true;
-  window.__museDlHook2 = 1;
-  var oc = URL.createObjectURL;
-  URL.createObjectURL = function(o){ var u = oc.apply(this, arguments);
-    try { window.__museDl.push({u:u, type:(o && o.type) || '', size:(o && o.size) || 0}); } catch(e) {}
-    return u; };
-  var ac = HTMLAnchorElement.prototype.click;
-  HTMLAnchorElement.prototype.click = function(){
-    if (window.__museDlBlock && this.download) { window.__museDl.push({u:this.href, type:'anchor', name:this.download}); return; }
-    return ac.apply(this, arguments); };
-  // Muse thu hồi blob NGAY sau khi bấm tải (đã gặp thật: đọc lại → "Failed to fetch"). Trong lúc tool tải,
-  // bỏ qua lệnh thu hồi; tool tự thu hồi sau khi đọc xong (`_FETCH_JS` + revoke).
-  var rv = URL.revokeObjectURL;
-  window.__museRevoke = rv;
-  URL.revokeObjectURL = function(u){ if (window.__museDlBlock) return; return rv.apply(this, arguments); };
+  window.__museDlErr = [];
+  if (window.__museDlHook3) return true;
+  window.__museDlHook3 = 1;
+  if (!window.__museDlHook2) {
+    window.__museDlHook2 = 1;
+    var oc = URL.createObjectURL;
+    URL.createObjectURL = function(o){ var u = oc.apply(this, arguments);
+      try { window.__museDl.push({u:u, type:(o && o.type) || '', size:(o && o.size) || 0}); } catch(e) {}
+      return u; };
+    var ac = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function(){
+      if (this.download) {
+        window.__museDl.push({u:this.href, type:'anchor', name:this.download});
+        if (window.__museDlBlock) return;
+      }
+      return ac.apply(this, arguments); };
+    var rv = URL.revokeObjectURL;
+    window.__museRevoke = rv;
+    URL.revokeObjectURL = function(u){ if (window.__museDlBlock) return; return rv.apply(this, arguments); };
+  }
+  var ce = console.error;
+  console.error = function(){
+    try {
+      var s = Array.from(arguments).map(function(a){
+        if (a instanceof Error) return a.message || String(a);
+        if (a && typeof a === 'object') return (a.error && (a.error.message || String(a.error))) || a.message || '';
+        return String(a || '');
+      }).join(' ');
+      if (/Failed to download video|over Noise|EctoCopyButton/i.test(s)) window.__museDlErr.push(s.slice(0, 300));
+    } catch(e) {}
+    return ce.apply(this, arguments);
+  };
   return true;
 })()"""
 # Chữ thông báo NGOÀI khung chat (banner/toast/hộp thoại/vùng ô nhập) — vd "Bạn đã đạt đến giới hạn sử dụng"
@@ -512,7 +540,43 @@ _FETCH_JS = """new Promise(function(res){
 })"""
 
 
+_MIN_VIDEO_BYTES = 100 * 1024
+
+
+def _video_check(r: dict) -> str:
+    """Kiểm tra file video đọc về (từ đĩa `{'bytes': ...}` hoặc `_FETCH_JS` `{'b64': ...}`).
+    Trả '' nếu đạt, ngược lại là lý do.
+    Đạt khi: đọc không lỗi, MIME là video/*, ≥100KB, và đúng file MP4 (hộp 'ftyp' ở byte 4-8)."""
+    if not r or r.get('error') or (not r.get('b64') and not r.get('bytes')):
+        return f'đọc lỗi ({(r or {}).get("error") or "rỗng"})'
+    mime = (r.get('type') or '').lower()
+    if mime and not mime.startswith('video/') and not mime.startswith('application/octet'):
+        return f'không phải video ({mime})'
+    raw = r.get('bytes')
+    if raw is not None:
+        head = raw[:16]
+        size = len(raw)
+    else:
+        try:
+            head = base64.b64decode(r['b64'][:24])
+        except Exception:
+            return 'dữ liệu hỏng'
+        size = r.get('size') or len(r['b64']) * 3 // 4
+    if size < _MIN_VIDEO_BYTES:
+        return f'file quá nhỏ ({size} byte)'
+    if head[4:8] != b'ftyp':
+        return 'không phải file MP4 (thiếu ftyp)'
+    return ''
+
+
 class MuseLane:
+    # Lỗi tài khoản/vùng vĩnh viễn → tắt profile ngay, KHÔNG hẹn tự bật lại sau 24h (đã gặp 19 task cháy
+    # liên tiếp trên #127 ngày 2026-12-17: "video generation isn't available in this account's country or region").
+    _PERM_STOP_RE = re.compile(
+        r"country or region|isn['’]t available in this account|not available in your (?:country|region)|"
+        r"không khả dụng ở quốc gia|khu vực của tài khoản", re.I)
+    _NOISE_FAIL_STOP_STREAK = 2     # 2 video liên tiếp lỗi kênh Noise → proxy quá chậm, tắt profile tránh đốt quota
+
     def __init__(self, worker):
         self._late: dict = {}        # task hết giờ chờ nhưng CHƯA báo lỗi — còn chờ nền (tránh giao trùng sang tài khoản khác)
         self._recover_due = True      # quét media đã tạo mà chưa nhận: lúc khởi động + mỗi lần nạp lại chat
@@ -529,6 +593,15 @@ class MuseLane:
         self.error_count = 0
         self.inflight = 0
         self._seen: set = set()      # src blob đã xử lý — không gán lại cho lô sau
+        self._noise_fail_streak = 0
+        self._last_dl_noise_err = False
+        self._dl_retries: dict = {}  # tid → số lần đã đẩy sang _late để thử tải lại
+        self._uploads: list = []     # các luồng upload chạy nền (pipelining)
+        self._upload_lock = threading.Lock()
+        self._display_name = ''
+        self._display_name_at = 0.0
+        self._dl_dir: Path | None = None
+        self._dl_disk_ok: bool | None = None
 
     # ── tiện ích ────────────────────────────────────────────────────────────
     def _log(self, level, msg):
@@ -537,9 +610,24 @@ class MuseLane:
     def _stopped(self) -> bool:
         return self.w._stop.is_set() or self._halt.is_set()
 
+    def _active_uploads(self) -> int:
+        with self._upload_lock:
+            self._uploads = [t for t in self._uploads if t.is_alive()]
+            return len(self._uploads)
+
+    def _wait_uploads(self, timeout: float = 60.0):
+        deadline = time.time() + timeout
+        while True:
+            with self._upload_lock:
+                alive = [t for t in self._uploads if t.is_alive()]
+                self._uploads = alive
+            if not alive or time.time() >= deadline:
+                return
+            alive[0].join(timeout=max(0.2, min(2.0, deadline - time.time())))
+
     @property
     def busy(self) -> bool:
-        return self.inflight > 0
+        return self.inflight > 0 or self._active_uploads() > 0
 
     @property
     def running(self) -> bool:
@@ -586,26 +674,47 @@ class MuseLane:
         return True
 
     def _keepalive_loop(self):
-        while not self._halt.wait(POLL_INTERVAL):
+        # Gửi keepalive đều mỗi 5s (ngưỡng offline của backend là 30s) và KHÔNG gọi pm.get() ở mỗi nhịp
+        # (tránh nghẽn HTTP khi chạy 5-10 profile song song → rớt ngưỡng 30s gây chạy trùng task).
+        step = max(2, min(int(POLL_INTERVAL), 5))
+        while not self._halt.wait(step):
             try:
-                self._heartbeat(running=(getattr(self, 'inflight', 0) or 0) + len(self._late),
-                                keepalive_only=True)
+                running = (getattr(self, 'inflight', 0) or 0) + len(self._late) + self._active_uploads()
+                self._heartbeat(running=running, keepalive_only=True)
             except Exception:
                 pass
 
     def stop(self):
         self._halt.set()
+        self._wait_uploads(timeout=30.0)
         try:
             if self.tab:
                 self.tab.close()
         except Exception:
             pass
+        if self._dl_dir is not None:
+            try:
+                shutil.rmtree(self._dl_dir, ignore_errors=True)
+            except Exception:
+                pass
+            self._dl_dir = None
 
     # ── heartbeat riêng ──────────────────────────────────────────────────────
+    def _cached_profile(self, refresh: bool = False) -> dict:
+        now = time.time()
+        if refresh or not self._display_name or (now - self._display_name_at) > 120:
+            prof = pm.get(self.profile_id) or self.w.profile or {}
+            nm = (prof.get('display_name') or '').strip() or prof.get('profile_name', '')
+            if nm:
+                self._display_name = nm
+            self._display_name_at = now
+            return prof
+        return self.w.profile or {}
+
     def _heartbeat(self, running: int = 0, keepalive_only: bool = False) -> list:
         try:
-            profile = pm.get(self.profile_id) or self.w.profile
-            name = (profile.get('display_name') or '').strip() or profile.get('profile_name', '')
+            profile = self._cached_profile(refresh=not keepalive_only)
+            name = (profile.get('display_name') or '').strip() or profile.get('profile_name', '') or self._display_name
             body = {'machineCode': self.machine_code, 'runningCount': running, 'waitingCount': 0,
                     'taskMode': 'all', 'displayName': f'[MUSE] {name}',
                     'machineType': 'selenium_profile', 'maxConcurrent': self._batch_size()}
@@ -722,8 +831,6 @@ class MuseLane:
         profile. Trả True nếu đã kích hoạt dừng."""
         if getattr(self, '_stop_triggered', False):
             return True
-        if not self._stop_keywords():
-            return False
         try:
             text = self.tab.evaluate(_PAGE_NOTICE_JS, timeout=20, await_promise=False) or ''
             # Tin Muse cuối khung chat (sau tin người dùng cuối). Chỉ xét tin XUẤT HIỆN SAU khi làn khởi
@@ -739,7 +846,8 @@ class MuseLane:
                     text = (text + '\n' + '\n'.join(fresh)).strip()
         except Exception:
             return False
-        hit = self._stop_keyword_hit(text)
+        m_perm = self._PERM_STOP_RE.search(self._norm(text))
+        hit = m_perm.group(0) if m_perm else self._stop_keyword_hit(text)
         if not hit:
             return False
         line = next((ln for ln in text.splitlines() if hit in self._norm(ln)), text)[:300]
@@ -844,6 +952,8 @@ class MuseLane:
             except Exception as e:
                 self._log('error', f'✘ Task #{tid}: {e}')
                 self._report_error(tid, str(e))
+                if not getattr(self, '_stop_triggered', False):
+                    self._report_profile_alert('download_failed', f'Task #{tid}: {e}')
         used = {id(m) for m in got.values()}
         for tid in self._reject_wrong_kind([t for t, _ in self._late.values()],
                                            [m for m in media if id(m) not in used]):
@@ -858,18 +968,42 @@ class MuseLane:
                 self._late.pop(tid, None)
                 self._expire(tid, t, 'Hết thời gian chờ kết quả từ Muse (kể cả chờ nền)')
 
-    def _check_stop_keywords(self, text: str):
-        """Lỗi trả về chứa từ khóa trong `muse_stop_keywords` (vd limit, timeout) → TẮT profile này
-        (enabled=0 + dừng worker) để auto-scale không tự mở lại tới khi bật tay."""
+    def _report_profile_alert(self, alert_type: str, message: str):
+        """(2026-12-17) Đẩy cảnh báo lỗi profile (`download_failed` / `region_blocked`) lên backend
+        ToolSub để hiện khung thông báo trên cùng giao diện web (Nano Banana Pro / các trang project)."""
         try:
-            hit = self._stop_keyword_hit(text)
-            if not hit or getattr(self, '_stop_triggered', False):
-                return
-            self._stop_triggered = True
-            self._log('error', f'⛔ Lỗi chứa từ khóa "{hit}" → tắt profile (enabled=0) và dừng worker')
-            pid = self.profile_id
+            p = self._cached_profile()
+            cname = ''
+            try:
+                from .client_identity import get_identity
+                cname = (get_identity() or {}).get('client_name') or ''
+            except Exception:
+                pass
+            self.w._req('POST', f'{FLOW_SERVER}/api/media/profile_alert', quiet=True, body={
+                'profileId': self.profile_id,
+                'profileName': p.get('profile_name') or f'profile-{self.profile_id}',
+                'displayName': p.get('display_name') or '',
+                'machineCode': self.machine_code,
+                'clientName': cname,
+                'alertType': alert_type,
+                'message': str(message)[:1000],
+            })
+        except Exception:
+            pass
 
-            def _do():
+    def _stop_profile(self, reason: str, schedule_resume: bool = True, alert_type: str | None = None):
+        """Tắt profile (`enabled=0`) và dừng worker; `schedule_resume=True` hẹn tự bật lại sau
+        `muse_resume_hours` (dùng cho hết limit theo ngày/tuần; lỗi chặn vùng / proxy hỏng thì False)."""
+        if getattr(self, '_stop_triggered', False):
+            return
+        self._stop_triggered = True
+        self._log('error', f'⛔ {reason} → tắt profile (enabled=0) và dừng worker')
+        if alert_type:
+            self._report_profile_alert(alert_type, reason)
+        pid = self.profile_id
+
+        def _do():
+            if schedule_resume:
                 try:
                     hrs = float(get_local_settings().get('muse_resume_hours') or 0)
                     if hrs > 0:
@@ -878,16 +1012,31 @@ class MuseLane:
                         self._log('info', f'⏳ Tự bật lại profile sau {hrs:g} giờ')
                 except Exception as e:
                     self._log('warn', f'Hẹn giờ bật lại lỗi: {e}')
-                try:
-                    pm.update(pid, enabled=0)
-                except Exception as e:
-                    self._log('warn', f'Tắt profile lỗi: {e}')
-                try:
-                    from .dispatcher import _stop_worker
-                    _stop_worker(pid)
-                except Exception as e:
-                    self._log('warn', f'Dừng worker lỗi: {e}')
-            threading.Thread(target=_do, daemon=True).start()
+            try:
+                pm.update(pid, enabled=0)
+            except Exception as e:
+                self._log('warn', f'Tắt profile lỗi: {e}')
+            try:
+                from .dispatcher import _stop_worker
+                _stop_worker(pid)
+            except Exception as e:
+                self._log('warn', f'Dừng worker lỗi: {e}')
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _check_stop_keywords(self, text: str):
+        """Lỗi trả về chứa từ khóa dừng (`muse_stop_keywords` hoặc chặn vùng tài khoản) → TẮT profile."""
+        try:
+            if getattr(self, '_stop_triggered', False):
+                return
+            m_perm = self._PERM_STOP_RE.search(self._norm(text))
+            if m_perm:
+                self._stop_profile(f'Tài khoản bị chặn vùng/tính năng ("{m_perm.group(0)}")',
+                                   schedule_resume=False, alert_type='region_blocked')
+                return
+            hit = self._stop_keyword_hit(text)
+            if not hit:
+                return
+            self._stop_profile(f'Lỗi chứa từ khóa "{hit}"', schedule_resume=True)
         except Exception:
             pass
 
@@ -913,6 +1062,8 @@ class MuseLane:
         stop = self._halt
         while not self._stopped():
             try:
+                if self._apply_pending_cookie():
+                    continue
                 if self.need_login or time.time() < self._backoff_until:
                     self._heartbeat(keepalive_only=True)
                     if self.need_login and self._ensure_page():
@@ -950,20 +1101,80 @@ class MuseLane:
                     stop.wait(POLL_INTERVAL)
                     continue
                 t0 = time.time()
-                self._run_batch(tasks)
+                self._run_batch(tasks, bg_upload=True)
                 gap = float(self._settings().get('muse_batch_gap_secs') or 0)
                 left = gap - (time.time() - t0)
                 if left > 0:
                     self._log('info', f'⏳ Nghỉ {left:.0f}s cho đủ khoảng cách giữa 2 lô ({gap:.0f}s)')
                     while left > 0 and not self._stopped():
-                        self._heartbeat(keepalive_only=True)
+                        self._heartbeat(running=len(self._late) + self._active_uploads(), keepalive_only=True)
                         step = min(left, POLL_INTERVAL)
                         stop.wait(step)
                         left -= step
             except Exception as e:
                 self._log('error', f'Vòng lặp lỗi: {e}')
                 stop.wait(POLL_INTERVAL)
+        self._wait_uploads(timeout=60.0)
         self._log('info', f'Làn Muse dừng (xong {self.done_count}, lỗi {self.error_count})')
+
+    def _apply_pending_cookie(self) -> bool:
+        """Đổi tài khoản bằng cookie (server/muse_cookie.py). Chỉ nạp khi làn RẢNH
+        (không task đang tạo/chờ nền — kết quả của tài khoản cũ sẽ không thấy được
+        ở tài khoản mới); trong lúc chờ thì không nhận task mới. Trả True nếu vừa xử lý."""
+        from . import muse_cookie
+        raw = muse_cookie.pending_cookie(self.profile_id)
+        if not raw:
+            return False
+        if self.inflight or self._late or self._active_uploads():
+            if self._late:
+                self._poll_late()
+            self._heartbeat(keepalive_only=True)
+            if not getattr(self, '_cookie_wait_logged', False):
+                self._cookie_wait_logged = True
+                self._log('info', f'🔑 Có cookie tài khoản mới — chờ {len(self._late)} task đang chờ kết quả xong rồi mới đổi')
+            self._halt.wait(POLL_INTERVAL)
+            return True
+        self._cookie_wait_logged = False
+        cookies, err = muse_cookie.validate(raw)
+        if err:
+            self._log('error', f'🔑 Cookie không hợp lệ: {err} — bỏ qua')
+            muse_cookie.mark_applied(self.profile_id)
+            return False
+        try:
+            res = muse_cookie.apply(lambda m, p: self.tab.send(m, p, timeout=20), cookies)
+        except Exception as e:
+            self._log('error', f'🔑 Nạp cookie lỗi: {e} — thử lại sau')
+            self._halt.wait(POLL_INTERVAL)
+            return True
+        muse_cookie.mark_applied(self.profile_id)
+        self._log('info', f'🔑 Đã đổi tài khoản bằng cookie: xoá {res["removed"]} cookie cũ, '
+                          f'nạp {res["set"]}/{len(cookies)} cookie mới'
+                          + (f' (lỗi: {", ".join(res["failed"])})' if res['failed'] else '')
+                          + f'; dữ liệu trang đã xoá: {res.get("storage")}')
+        self._seen = set()
+        self._recover_due = True
+        self._onboard_done = False
+        self.need_login = False
+        self._backoff_until = 0.0
+        self._stop_triggered = False
+        try:
+            self.tab.navigate(MUSE_URL, wait=40)
+        except Exception:
+            pass
+        time.sleep(3)
+        st = self._state()
+        for _ in range(10):
+            if st.get('ready'):
+                break
+            time.sleep(1.5)
+            st = self._state()
+        if st.get('ready'):
+            self._log('info', '🔑 Cookie mới đăng nhập muse.ai thành công')
+        else:
+            self._log('warn', '🔑 Nạp cookie xong nhưng muse.ai chưa vào được chat — cookie có thể '
+                              'đã hết hạn/bị đăng xuất. Tool sẽ thử đăng nhập bằng email/mật khẩu '
+                              'đã lưu của profile (tài khoản CŨ) nếu có.')
+        return True
 
     def _state(self) -> dict:
         return self.tab.evaluate(_STATE_JS, timeout=20, await_promise=False) or {}
@@ -1021,10 +1232,10 @@ class MuseLane:
     def _media(self) -> list:
         return self.tab.evaluate(_MEDIA_JS, timeout=20, await_promise=False) or []
 
-    def _run_batch(self, tasks: list):
+    def _run_batch(self, tasks: list, bg_upload: bool = False):
         self.inflight = len(tasks)
         try:
-            self._run_batch_inner(tasks)
+            self._run_batch_inner(tasks, bg_upload=bg_upload)
         finally:
             self.inflight = 0
 
@@ -1113,7 +1324,7 @@ class MuseLane:
                 self._log('warn', f'Task #{t["id"]}: tải kết quả có sẵn lỗi ({e}) — gửi lại Muse')
         return [t for t in tasks if t['id'] not in done]
 
-    def _run_batch_inner(self, tasks: list):
+    def _run_batch_inner(self, tasks: list, bg_upload: bool = False):
         for t in tasks:
             try:
                 self.w._req('POST', f'{FLOW_SERVER}/api/media/task/processing',
@@ -1146,30 +1357,53 @@ class MuseLane:
         s = self._settings()
         timeout = max(int(s.get('muse_image_timeout') or 300) if not any(is_video_task(t) for t in sent)
                       else int(s.get('muse_video_timeout') or 600), 60)
+        grace = max(0, int(s.get('muse_late_grace_secs') or 0))
         pending = {t['id']: t for t in sent}
         t_start = time.time()
         last_ka = time.time()
-        results: dict = {}
+        finished: set = set()
         while pending and not self._stopped() and time.time() - t_start < timeout:
-            time.sleep(3)
+            time.sleep(1)
             new = [m for m in self._media() if m['src'] not in baseline]
             got = assign_media(list(pending.values()), new,
                                order_fallback=not s.get('muse_name_token', 1))
             for tid, m in got.items():
                 if tid in pending and (time.time() - t_start > 4):
-                    results[tid] = m
-                    baseline.add(m['src'])
-                    pending.pop(tid)
+                    task = pending.pop(tid)
+                    # Tải NGAY khi từng video/ảnh vừa xuất hiện (không chờ cả lô xong hết — tránh khoảng
+                    # lặng dài và tránh ô video bị đẩy khỏi vùng ảo hoá [role=log] khi tin sau xuất hiện).
+                    try:
+                        self._finish(task, m, bg_upload=bg_upload)
+                        baseline.add(m['src'])
+                        self._seen.add(m['src'])
+                        if not bg_upload or m.get('kind') != 'video':
+                            self._sent_drop(tid)
+                        finished.add(tid)
+                    except Exception as e:
+                        if not self._last_dl_noise_err and grace and self._dl_retries.get(tid, 0) < 1 and not self._stopped():
+                            self._dl_retries[tid] = self._dl_retries.get(tid, 0) + 1
+                            self._late[tid] = (task, time.time() + min(grace, 180))
+                            self._log('warn', f'⏳ Task #{tid}: video đã có nhưng tải lỗi tạm ({e}) — giữ chờ nền để thử tải lại')
+                        else:
+                            baseline.add(m['src'])
+                            self._log('error', f'✘ Task #{tid}: {e}')
+                            self._report_error(tid, str(e))
+                            if not getattr(self, '_stop_triggered', False):
+                                self._report_profile_alert('download_failed', f'Task #{tid}: {e}')
+                    if self._stopped():
+                        break
+            if self._stopped():
+                break
             if pending:
                 used = {id(m) for m in got.values()}
                 for tid in self._reject_wrong_kind(list(pending.values()), [m for m in new if id(m) not in used]):
                     pending.pop(tid, None)
             if pending:
                 for tid, reply in self._refusals(list(pending)).items():
-                    if tid in pending and tid not in results:
+                    if tid in pending and tid not in finished:
                         self._reject(pending.pop(tid), reply)
             if time.time() - last_ka >= POLL_INTERVAL:
-                self._heartbeat(running=len(pending), keepalive_only=True)
+                self._heartbeat(running=len(pending) + self._active_uploads(), keepalive_only=True)
                 last_ka = time.time()
                 if pending and self._check_page_notice():
                     # Hết lượt: các task chưa có kết quả trả về draft kèm lý do, rồi dừng.
@@ -1177,16 +1411,6 @@ class MuseLane:
                         self._report_error(tid, 'Muse báo hết giới hạn sử dụng trước khi tạo xong')
                     pending.clear()
                     break
-        for tid, m in results.items():
-            task = next(t for t in sent if t['id'] == tid)
-            try:
-                self._finish(task, m)
-                self._seen.add(m['src'])
-                self._sent_drop(tid)
-            except Exception as e:
-                self._log('error', f'✘ Task #{tid}: {e}')
-                self._report_error(tid, str(e))
-        grace = max(0, int(s.get('muse_late_grace_secs') or 0))
         for tid, t in pending.items():
             if grace and not self._stopped():
                 # KHÔNG báo lỗi ngay: báo lỗi → server giao lại cho tài khoản khác trong khi Muse vẫn
@@ -1197,10 +1421,21 @@ class MuseLane:
                 continue
             self._expire(tid, t, f'Hết {timeout}s chưa có kết quả từ Muse')
 
+    def _dismiss_blockers(self):
+        """Dọn nhanh modal Họ/Tên hoặc popup quảng cáo bật muộn trước khi thao tác click/đính file/Save."""
+        if not getattr(self.tab, 'port', None):
+            return
+        try:
+            from .muse_login import MuseLogin
+            MuseLogin(self.tab, self.w.profile, self._log).dismiss_popups()
+        except Exception:
+            pass
+
     # ── gửi 1 task vào chat ───────────────────────────────────────────────────
     def _send(self, task: dict):
         refs = self._download_refs(task)
         try:
+            self._dismiss_blockers()
             if refs:
                 self._attach(refs)
             text = build_prompt(task, self._settings())
@@ -1208,12 +1443,12 @@ class MuseLane:
             if not self.tab.evaluate(_CLEAR_JS, timeout=15, await_promise=False):
                 raise RuntimeError('Không thấy ô chat (textarea)')
             self.tab.send('Input.insertText', {'text': text}, timeout=20)
-            time.sleep(0.4)
+            time.sleep(0.35)
             for typ in ('keyDown', 'keyUp'):
                 self.tab.send('Input.dispatchKeyEvent', {
                     'type': typ, 'key': 'Enter', 'code': 'Enter', 'windowsVirtualKeyCode': 13,
                     'nativeVirtualKeyCode': 13, **({'text': '\r'} if typ == 'keyDown' else {})}, timeout=10)
-            time.sleep(1.5)        # cho React nhả ô nhập trước khi gửi tin kế tiếp
+            time.sleep(1.2)        # cho React nhả ô nhập trước khi gửi tin kế tiếp
         finally:
             for p in refs:
                 try:
@@ -1245,22 +1480,75 @@ class MuseLane:
         return out
 
     def _attach(self, paths: list):
-        """Đính file qua CDP `DOM.setFileInputFiles` lên `input[type=file]` (input có sẵn trong DOM)."""
-        # Xoá ảnh còn sót từ task trước (Muse giữ file đính cho tới khi gửi/gỡ).
-        if self.tab.evaluate(_CLEAR_ATTACH_JS, timeout=10, await_promise=False):
-            time.sleep(0.8)
-        self.tab.send('DOM.enable', timeout=10)
-        doc = self.tab.send('DOM.getDocument', {'depth': 0}, timeout=15)
-        node = self.tab.send('DOM.querySelector', {
-            'nodeId': doc['root']['nodeId'], 'selector': 'input[type=file]'}, timeout=15)
-        if not node.get('nodeId'):
-            raise RuntimeError('Không thấy input[type=file] để đính ảnh tham chiếu')
-        self.tab.send('DOM.setFileInputFiles', {'nodeId': node['nodeId'], 'files': paths}, timeout=30)
-        for _ in range(30):
-            if self.tab.evaluate(_ATTACHED_JS, timeout=10, await_promise=False):
-                return
-            time.sleep(0.5)
+        """Đính file qua CDP `DOM.setFileInputFiles` lên `input[type=file]` (input có sẵn trong DOM).
+        Thử tối đa 2 lần: lúc profile mới đăng nhập, Muse hay nổ `HatchErrorBoundary` làm remount
+        input trong 15-40s đầu (gặp thật ở 3/5 profile mới 2026-12-17) → chờ 3s rồi đính lại."""
+        for attempt in range(2):
+            if attempt > 0:
+                self._log('warn', 'Đính ảnh tham chiếu lần 1 chưa ăn (Muse đang nạp VM?) — thử lại sau 3s')
+                time.sleep(3)
+                self._dismiss_blockers()
+            # Xoá ảnh còn sót từ task trước (Muse giữ file đính cho tới khi gửi/gỡ).
+            if self.tab.evaluate(_CLEAR_ATTACH_JS, timeout=10, await_promise=False):
+                time.sleep(0.5)
+            self.tab.send('DOM.enable', timeout=10)
+            doc = self.tab.send('DOM.getDocument', {'depth': 0}, timeout=15)
+            node = self.tab.send('DOM.querySelector', {
+                'nodeId': doc['root']['nodeId'], 'selector': 'input[type=file]'}, timeout=15)
+            if not node.get('nodeId'):
+                if attempt == 0:
+                    continue
+                raise RuntimeError('Không thấy input[type=file] để đính ảnh tham chiếu')
+            self.tab.send('DOM.setFileInputFiles', {'nodeId': node['nodeId'], 'files': paths}, timeout=30)
+            checks = 20 if attempt == 0 else 24
+            for _ in range(checks):
+                if self.tab.evaluate(_ATTACHED_JS, timeout=10, await_promise=False):
+                    return
+                time.sleep(0.5)
         raise RuntimeError('Đính ảnh tham chiếu không thành công (không thấy nút gỡ đính kèm)')
+
+    def _ensure_media_in_dom(self, label: str) -> bool:
+        """Khung chat ảo hoá chỉ giữ ~2 ô gần đáy — nếu ô media cần tải đã bị đẩy lên trên thì cuộn
+        ngược lên tối đa 6 bước để đưa nó lại vào DOM trước khi bấm Save/Xem to."""
+        if not label or not getattr(self.tab, 'port', None):
+            return True
+        chk = ("(function(l){return Array.from(document.querySelectorAll('[aria-label]'))"
+               ".some(function(e){return e.getAttribute('aria-label')===l;});})(%s)" % json.dumps(label))
+        try:
+            if self.tab.evaluate(chk, timeout=10, await_promise=False):
+                return True
+            for _ in range(6):
+                self.tab.evaluate(_SCROLL_UP_JS, timeout=10, await_promise=False)
+                time.sleep(0.5)
+                if self.tab.evaluate(chk, timeout=10, await_promise=False):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _ensure_dl_dir(self) -> Path | None:
+        """Bật tải thẳng ra thư mục tạm trên đĩa qua CDP `Browser.setDownloadBehavior` (thay cho đẩy
+        15-30MB base64 qua WebSocket CDP). Trả Path nếu bật được, None để fallback sang đọc blob."""
+        if not getattr(self.tab, 'port', None):
+            return None
+        if self._dl_disk_ok is False:
+            return None
+        if self._dl_dir is None:
+            self._dl_dir = Path(tempfile.mkdtemp(prefix=f'muse_dl_{self.profile_id}_'))
+        if self._dl_disk_ok is True:
+            return self._dl_dir
+        for method, params in (
+            ('Browser.setDownloadBehavior', {'behavior': 'allow', 'downloadPath': str(self._dl_dir)}),
+            ('Page.setDownloadBehavior', {'behavior': 'allow', 'downloadPath': str(self._dl_dir)}),
+        ):
+            try:
+                self.tab.send(method, params, timeout=10)
+                self._dl_disk_ok = True
+                return self._dl_dir
+            except Exception:
+                continue
+        self._dl_disk_ok = False
+        return None
 
     # ── nhận kết quả ──────────────────────────────────────────────────────────
     def _cdp_click(self, x: float, y: float):
@@ -1277,26 +1565,38 @@ class MuseLane:
             except Exception:
                 pass
 
-    def _download_video(self, media: dict, timeout: float = 90) -> str:
-        """Lấy video qua menu của tin nhắn Muse: "More options" › "Download". Muse tự tải file về thành
-        blob rồi tạo <a download> — móc `_DL_HOOK_JS` bắt blob đó và chặn bước lưu xuống ổ đĩa. Chạy được cả
-        khi ô video còn xám (chưa có poster/<video>), là trạng thái hay gặp sau khi tải lại trang.
-        Trả blob URL (video/mp4) hoặc '' nếu không lấy được."""
+    def _download_video(self, media: dict, timeout: float = 90):
+        """Lấy video qua menu của tin nhắn Muse: "More options" › "Save/Download".
+        - Ưu tiên chế độ ghi thẳng xuống đĩa qua CDP `setDownloadBehavior` → trả `{'bytes', 'type', 'size'}`
+          (< 50ms, không đẩy 15-30MB base64 qua WebSocket CDP).
+        - Dự phòng chế độ bắt blob (`window.__museDlBlock = true`) → trả blob URL (`str`).
+        - Bắt lỗi console `Failed to download video` / `over Noise` để fail-fast ngay lập tức thay vì chờ
+          đủ 90s vô ích (đặt `self._last_dl_noise_err = True`). Trả '' nếu không lấy được."""
+        self._last_dl_noise_err = False
         sel = json.dumps(media.get('label') or '')
         msg = ("var l=%s;var b=Array.from(document.querySelectorAll('[aria-label]'))"
                ".find(function(e){return e.getAttribute('aria-label')===l;}); if(!b) return null;"
                "var log=b.closest('[role=log]'); var msg=b;"
                "while(log&&msg.parentElement&&msg.parentElement!==log) msg=msg.parentElement;" % sel)
+        dl_dir = self._ensure_dl_dir()
+        disk_mode = dl_dir is not None
+        if disk_mode:
+            for f in list(dl_dir.iterdir()):
+                try:
+                    f.unlink()
+                except Exception:
+                    pass
         try:
             self.tab.evaluate(_DL_HOOK_JS, timeout=10, await_promise=False)
-            self.tab.evaluate('window.__museDlBlock = true', timeout=10, await_promise=False)
+            self.tab.evaluate('window.__museDlBlock = ' + ('false' if disk_mode else 'true'),
+                              timeout=10, await_promise=False)
             btn_js = ("(function(){" + msg + "var m=Array.from(msg.querySelectorAll("
                 "'button[data-pel-click=\"chat_message_overflow_open\"],button[aria-label=\"More options\"],"
                 "button[aria-label=\"Tùy chọn khác\"],button[aria-label=\"Thêm tùy chọn\"],"
                 "button[aria-label=\"Lựa chọn khác\"],button[aria-haspopup=\"menu\"]')).find(function(e){"
                 "var r=e.getBoundingClientRect();return r.width>0&&r.height>0;});"
                 "if(!m) return null; %s var q=m.getBoundingClientRect();"
-                "return [q.x+q.width/2, q.y+q.height/2];})()")
+                "return [q.x+q.width/2, q.y+q.height/2, q.top>=0 && q.bottom<=window.innerHeight];})()")
             # Mục tải: data-pel-click="media_download" (chữ hiện "Save"/"Download"/"Lưu"/"Tải xuống").
             item_js = ("(function(){var x=document.querySelector('[role=menuitem][data-pel-click=\"media_download\"]')"
                        "||Array.from(document.querySelectorAll('[role=menuitem]')).find(function(e){"
@@ -1304,25 +1604,33 @@ class MuseLane:
                        "if(!x) return null; var q=x.getBoundingClientRect(); return [q.x+q.width/2, q.y+q.height/2];})()")
             item = None
             for attempt in range(3):
-                # Cuộn tới nút rồi ĐO LẠI sau khi layout ổn định (ô media nạp xong làm danh sách xê dịch;
-                # bấm theo toạ độ đo ngay sau khi cuộn hay trượt → menu không mở).
-                if not self.tab.evaluate(btn_js % "m.scrollIntoView({block:'center'});", timeout=10,
-                                         await_promise=False):
+                # Nút đã nằm gọn trong màn hình thì không cần cuộn + chờ 0.8s (tiết kiệm ~0.7s/video).
+                st0 = self.tab.evaluate(btn_js % "", timeout=10, await_promise=False)
+                if not st0:
                     self._log('warn', 'Tải video: không thấy nút "More options" của tin nhắn chứa video')
                     return ''
-                time.sleep(0.8)
-                pos = self.tab.evaluate(btn_js % "", timeout=10, await_promise=False)
-                if not pos:
-                    continue
+                if st0[2] and attempt == 0:
+                    pos = st0[:2]
+                    time.sleep(0.12)
+                else:
+                    if not self.tab.evaluate(btn_js % "m.scrollIntoView({block:'center'});", timeout=10,
+                                             await_promise=False):
+                        return ''
+                    time.sleep(0.35)
+                    st1 = self.tab.evaluate(btn_js % "", timeout=10, await_promise=False)
+                    if not st1:
+                        continue
+                    pos = st1[:2]
                 self._cdp_click(*pos)
-                for _ in range(6):
-                    time.sleep(0.4)
+                for _ in range(15):
+                    time.sleep(0.12)
                     item = self.tab.evaluate(item_js, timeout=10, await_promise=False)
                     if item:
                         break
                 if item:
                     break
                 self._escape()
+                self._dismiss_blockers()
             if not item:
                 names = self.tab.evaluate("Array.from(document.querySelectorAll('[role=menuitem]'))"
                                           ".map(function(e){return (e.innerText||'').trim();})",
@@ -1330,32 +1638,57 @@ class MuseLane:
                 self._log('warn', f'Tải video: menu không có mục Download (thấy: {names})')
                 self._escape()
                 return ''
-            # Xoá các blob ghi được trước lúc bấm (vd avatar vẽ lại khi mở menu) — chỉ giữ file tạo sau cú bấm.
-            self.tab.evaluate('window.__museDl = []', timeout=10, await_promise=False)
+            # Xoá các blob/lỗi ghi được trước lúc bấm — chỉ giữ dữ liệu tạo sau cú bấm.
+            self.tab.evaluate('window.__museDl = []; window.__museDlErr = []', timeout=10, await_promise=False)
             self._cdp_click(*item)
             end = time.time() + timeout
-            # Chỉ nhận ĐÚNG file Muse tải: ưu tiên thẻ <a download> (tên file = tên trong nhãn ô). Blob
-            # video/* chỉ là dự phòng và phải KHÁC blob của avatar linh vật Muse (video ~4s lặp lại,
-            # `video[data-hatch-avatar-layer]`) — avatar cũng tạo blob qua URL.createObjectURL khi vẽ lại.
             fname = (media.get('label') or '').rsplit(' ', 1)[-1].strip().lower()
             avatar_js = ("Array.from(document.querySelectorAll('video[data-hatch-avatar-layer]'))"
                          ".map(function(v){return v.currentSrc||v.src||'';})")
             blob_seen_at = None
-            while time.time() < end:
-                got = self.tab.evaluate('window.__museDl', timeout=10, await_promise=False) or []
-                anchors = [g for g in got if g.get('type') == 'anchor' and g.get('u')]
-                anc = next((g for g in anchors if fname and (g.get('name') or '').lower() == fname), None) \
-                    or next((g for g in anchors if (g.get('name') or '').lower().endswith('.mp4')), None)
-                if anc:
-                    return anc['u']
-                avatars = set(self.tab.evaluate(avatar_js, timeout=10, await_promise=False) or [])
-                vids = [g for g in got if (g.get('type') or '').startswith('video/') and g.get('u') not in avatars]
-                if vids:
-                    # Chờ thêm chút cho thẻ <a download> (chắc chắn hơn); hết chờ thì lấy blob lớn nhất.
-                    blob_seen_at = blob_seen_at or time.time()
-                    if time.time() - blob_seen_at >= 3:
-                        return max(vids, key=lambda g: g.get('size') or 0)['u']
-                time.sleep(1)
+            last_disk_size = {}
+            while time.time() < end and not self._stopped():
+                # 1. Fail-fast ngay nếu Muse báo lỗi tải Noise/video (đỡ chờ thừa 30-95s!)
+                errs = self.tab.evaluate('window.__museDlErr || []', timeout=10, await_promise=False) or []
+                if errs:
+                    msg_err = str(errs[-1])
+                    self._last_dl_noise_err = ('noise' in msg_err.lower() or 'failed to download video' in msg_err.lower())
+                    self._log('warn', f'Tải video: Muse báo lỗi sớm ({msg_err[:180]}) — dừng chờ ngay')
+                    return ''
+                # 2. Chế độ đĩa (nhanh nhất): đọc file MP4 Chrome vừa ghi xong trong dl_dir
+                if disk_mode:
+                    cands = [p for p in dl_dir.iterdir()
+                             if p.is_file() and not p.name.endswith(('.crdownload', '.tmp', '.part'))]
+                    pick = next((p for p in cands if fname and p.name.lower() == fname), None) \
+                        or next((p for p in cands if p.suffix.lower() == '.mp4'), None)
+                    if pick is not None:
+                        try:
+                            sz = pick.stat().st_size
+                            if sz >= _MIN_VIDEO_BYTES and last_disk_size.get(pick.name) == sz:
+                                raw = pick.read_bytes()
+                                try:
+                                    pick.unlink()
+                                except Exception:
+                                    pass
+                                return {'bytes': raw, 'type': 'video/mp4', 'size': len(raw)}
+                            last_disk_size[pick.name] = sz
+                        except OSError:
+                            pass
+                else:
+                    # 3. Chế độ blob dự phòng
+                    got = self.tab.evaluate('window.__museDl', timeout=10, await_promise=False) or []
+                    anchors = [g for g in got if g.get('type') == 'anchor' and g.get('u')]
+                    anc = next((g for g in anchors if fname and (g.get('name') or '').lower() == fname), None) \
+                        or next((g for g in anchors if (g.get('name') or '').lower().endswith('.mp4')), None)
+                    if anc:
+                        return anc['u']
+                    avatars = set(self.tab.evaluate(avatar_js, timeout=10, await_promise=False) or [])
+                    vids = [g for g in got if (g.get('type') or '').startswith('video/') and g.get('u') not in avatars]
+                    if vids:
+                        blob_seen_at = blob_seen_at or time.time()
+                        if time.time() - blob_seen_at >= 2.0:
+                            return max(vids, key=lambda g: g.get('size') or 0)['u']
+                time.sleep(0.15)
             self._log('warn', f'Tải video: đã bấm Download nhưng {timeout:.0f}s không thấy Muse tạo file')
             return ''
         except Exception as e:
@@ -1364,6 +1697,64 @@ class MuseLane:
         finally:
             try:
                 self.tab.evaluate('window.__museDlBlock = false', timeout=10, await_promise=False)
+            except Exception:
+                pass
+
+    def _viewer_video(self, media: dict, timeout: float = 25) -> dict | None:
+        """Bấm vào ô video để Muse mở màn xem to (dialog có tên file + thẻ <video> blob thật), đọc file ngay
+        khi dialog còn mở (đóng thì blob có thể bị thu hồi) rồi Escape. Trả kết quả `_FETCH_JS`
+        ({type,size,b64}) hoặc None. Dùng khi nút Save hỏng."""
+        label = media.get('label') or ''
+        fname = label.rsplit(' ', 1)[-1].strip()
+        find = ("var l=%s;var b=Array.from(document.querySelectorAll('[aria-label]'))"
+                ".find(function(e){return e.getAttribute('aria-label')===l;});" % json.dumps(label))
+        try:
+            if not self.tab.evaluate("(function(){" + find + "if(!b) return false;"
+                                     "b.scrollIntoView({block:'center'}); return true;})()",
+                                     timeout=10, await_promise=False):
+                self._log('warn', 'Xem to: không thấy ô video trên trang')
+                return None
+            time.sleep(0.8)
+            pos = self.tab.evaluate("(function(){" + find + "if(!b) return null; var r=b.getBoundingClientRect();"
+                                    "return [r.left+r.width/2, r.top+r.height/2];})()",
+                                    timeout=10, await_promise=False)
+            if not pos:
+                return None
+            self._cdp_click(*pos)
+            # Video của màn xem to: ưu tiên nằm trong dialog có tên file, rồi tới video trong chính ô vừa bấm.
+            pick = ("(function(){var f=%s;" % json.dumps(fname.lower()) + find +
+                    "function ok(v){return v&&!v.hasAttribute('data-hatch-avatar-layer')&&v.readyState>=1"
+                    "&&/^blob:/.test(v.currentSrc||v.src||'');}"
+                    "var ds=Array.from(document.querySelectorAll('[role=dialog]')).filter(function(d){"
+                    "return f&&(d.innerText||'').toLowerCase().indexOf(f)!==-1;});"
+                    "for(var i=0;i<ds.length;i++){var v=Array.from(ds[i].querySelectorAll('video')).find(ok);"
+                    "if(v) return v.currentSrc||v.src;}"
+                    "if(b){var w=Array.from(b.querySelectorAll('video')).find(ok); if(w) return w.currentSrc||w.src;}"
+                    "if(ds.length){var a=Array.from(document.querySelectorAll('video')).filter(ok);"
+                    "if(a.length===1) return a[0].currentSrc||a[0].src;}"
+                    "return '';})()")
+            end = time.time() + timeout
+            src = ''
+            while time.time() < end and not self._stopped():
+                src = self.tab.evaluate(pick, timeout=10, await_promise=False) or ''
+                if src:
+                    break
+                time.sleep(1)
+            if not src:
+                self._log('warn', 'Xem to: không thấy thẻ video trong màn xem to')
+                return None
+            r = self.tab.evaluate(_FETCH_JS % json.dumps(src), timeout=240) or {}
+            if r.get('error') or not r.get('b64') or not (r.get('type') or '').startswith('video/'):
+                self._log('warn', f'Xem to: đọc video lỗi ({r.get("error") or r.get("type")})')
+                return None
+            self._log('info', f'Lấy video qua màn xem to ({(r.get("size") or 0) // 1024}KB)')
+            return r
+        except Exception as e:
+            self._log('warn', f'Xem to lỗi: {e}')
+            return None
+        finally:
+            try:
+                self._escape()
             except Exception:
                 pass
 
@@ -1457,36 +1848,107 @@ class MuseLane:
         bad = {k: v for k, v in seen.items() if v not in ('có sẵn', 'tải xong')}
         self._log('ok', f'🔁 Quét lại xong {len(seen)} task: tải thêm {got}, đã có sẵn {have}'
                   + (f', lỗi/bỏ qua {len(bad)}: ' + '; '.join(f'#{k} {v}' for k, v in list(bad.items())[:10]) if bad else ''))
+        dl_bad = {k: v for k, v in bad.items() if str(v).startswith('lỗi:')}
+        if dl_bad and not getattr(self, '_stop_triggered', False):
+            sample = '; '.join(f'#{k} {v}' for k, v in list(dl_bad.items())[:3])
+            self._report_profile_alert('download_failed', f'Quét lại không tải được {len(dl_bad)} task: {sample}')
 
-    def _finish(self, task: dict, media: dict):
+    def _upload_video_async(self, tid, data: bytes):
+        """Upload video ở luồng nền để giải phóng tab Muse nhận/gửi task kế tiếp ngay lập tức."""
+        def _run():
+            try:
+                self.w._upload_video_result(tid, data, source='muse', machine_code=self.machine_code)
+                self.done_count += 1
+                self._sent_drop(tid)
+                try:
+                    pm.bump_task_stat(self.profile_id, 'done')
+                except Exception:
+                    pass
+                self._log('ok', f'✔ Task #{tid} xong (video, {len(data) // 1024}KB)')
+            except Exception as e:
+                self._log('error', f'✘ Task #{tid}: upload video lỗi: {e}')
+                self._report_error(tid, f'Upload video lỗi: {e}')
+        t = threading.Thread(target=_run, daemon=True, name=f'muse-up-{self.profile_id}-{tid}')
+        with self._upload_lock:
+            self._uploads.append(t)
+        t.start()
+
+    def _finish(self, task: dict, media: dict, bg_upload: bool = False):
         tid = task['id']
         want = 'video' if is_video_task(task) else 'image'
         if media.get('kind') != want:
             raise RuntimeError(f'Muse trả {media.get("kind")} nhưng task cần {want} — không cập nhật')
+        self._last_dl_noise_err = False
+        self._dismiss_blockers()
         src = media['src']
         if media['kind'] == 'video':
-            # Ưu tiên: link <video> đã có → menu "More options › Download" (chạy được cả khi ô còn xám chưa
-            # tải hình) → dự phòng cuối: rê chuột cho Muse tạo thẻ <video>.
-            dl = '' if media.get('video') else self._download_video(media)
-            src = media.get('video') or dl or self._mount_video(media)
-            if not src:
-                raise RuntimeError('Không lấy được file video từ Muse (menu Download và rê chuột đều không ra file)')
+            self._ensure_media_in_dom(media.get('label') or '')
+            # Thử lần lượt từng cách; cách nào ra file KHÔNG đạt `_video_check()` thì chuyển cách kế tiếp:
+            # thẻ <video> có sẵn → nút Save → màn xem to (2026-12-17) → rê chuột.
+            r, fails = None, []
+            for name in ('video', 'save', 'viewer', 'hover'):
+                if self._stopped():
+                    break
+                got, blob = None, ''
+                try:
+                    if name == 'viewer':
+                        got = self._viewer_video(media)
+                    elif name == 'save':
+                        dl = self._download_video(media)
+                        if isinstance(dl, dict):
+                            got = dl
+                        elif dl:
+                            blob = dl
+                            got = self.tab.evaluate(_FETCH_JS % json.dumps(blob), timeout=240) or {}
+                    else:
+                        blob = media.get('video') if name == 'video' else self._mount_video(media)
+                        if blob:
+                            got = self.tab.evaluate(_FETCH_JS % json.dumps(blob), timeout=240) or {}
+                finally:
+                    if name == 'save' and blob:
+                        try:    # blob do tool giữ lại (không cho Muse thu hồi) — đọc xong thì thu hồi
+                            self.tab.evaluate('(window.__museRevoke||URL.revokeObjectURL).call(URL, %s)'
+                                              % json.dumps(blob), timeout=10, await_promise=False)
+                        except Exception:
+                            pass
+                if got is None:
+                    fails.append(f'{name}: {"lỗi kênh Noise" if (name == "save" and self._last_dl_noise_err) else "không ra file"}')
+                    if name == 'save' and self._last_dl_noise_err:
+                        # Kênh Noise bị timeout cứng 60s (proxy quá chậm) — viewer/hover cũng dùng Noise nên
+                        # bỏ qua luôn để không đốt thêm ~70s vô ích.
+                        self._noise_fail_streak += 1
+                        if self._noise_fail_streak >= self._NOISE_FAIL_STOP_STREAK:
+                            self._stop_profile(
+                                f'Proxy quá chậm / lỗi tải video qua Noise {self._noise_fail_streak} lần liên tiếp — '
+                                f'đổi proxy nhanh hơn (≥200 KB/s) rồi dùng "Quét lại 30 task" để lấy lại video đã tạo',
+                                schedule_resume=False, alert_type='download_failed')
+                        break
+                    continue
+                bad = _video_check(got)
+                if bad:
+                    fails.append(f'{name}: {bad}')
+                    self._log('warn', f'Task #{tid}: lấy video bằng "{name}" không đạt ({bad}) — thử cách khác')
+                    continue
+                if name != 'video':
+                    mode_tag = 'save-disk' if (name == 'save' and got.get('bytes') is not None) else name
+                    self._log('info', f'Task #{tid}: lấy video bằng "{mode_tag}"')
+                r = got
+                self._noise_fail_streak = 0
+                break
+            if r is None:
+                raise RuntimeError('Không lấy được file video từ Muse — ' + '; '.join(fails))
         else:
-            dl = ''
-        r = self.tab.evaluate(_FETCH_JS % json.dumps(src), timeout=240) or {}
-        if dl:
-            try:    # blob do tool giữ lại (không cho Muse thu hồi) — đọc xong thì thu hồi
-                self.tab.evaluate('(window.__museRevoke||URL.revokeObjectURL).call(URL, %s)' % json.dumps(dl),
-                                  timeout=10, await_promise=False)
-            except Exception:
-                pass
-        if r.get('error') or not r.get('b64'):
-            raise RuntimeError(f'Tải kết quả lỗi: {r.get("error") or "rỗng"}')
+            r = self.tab.evaluate(_FETCH_JS % json.dumps(src), timeout=240) or {}
+            if r.get('error') or not r.get('b64'):
+                raise RuntimeError(f'Tải kết quả lỗi: {r.get("error") or "rỗng"}')
         mime = (r.get('type') or '').lower()
         if mime and not mime.startswith(want + '/') and not mime.startswith('application/octet'):
             raise RuntimeError(f'File tải về là {mime} nhưng task cần {want} — không cập nhật')
-        data = base64.b64decode(r['b64'])
+        data = r['bytes'] if r.get('bytes') is not None else base64.b64decode(r['b64'])
         if media['kind'] == 'video':
+            if bg_upload:
+                self._upload_video_async(tid, data)
+                return
             self.w._upload_video_result(tid, data, source='muse', machine_code=self.machine_code)
         else:
             ext = 'webp' if 'webp' in (r.get('type') or '') else 'jpg' if 'jpeg' in (r.get('type') or '') else 'png'

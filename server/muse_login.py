@@ -17,6 +17,7 @@ chữ trên nút chỉ dùng khi không có gì khác, kèm cả bản tiếng V
 from __future__ import annotations
 
 import json
+import random
 import time
 
 _STATE_JS = r"""(function(){
@@ -75,8 +76,45 @@ _NAME_PICK_JS = r"""(function(){
 })()"""
 
 # Nút X của các popup quảng cáo: extension/app Muse, "Connect to shop smarter… (Walmart, Expedia…)".
-_POPUP_CLOSE_SEL = ('[data-pel-click="app_upsell_promo_close_click"],'
-                    '[data-pel-click="connector_announcement_dismiss"]')
+_POPUP_CLOSE_SEL = ('[data-pel-click="connector_announcement_dismiss"],'
+                    '[data-pel-click="app_upsell_promo_close_click"]')
+
+# Chỉ trả toạ độ nút NẾU nó đang nằm TRÊN CÙNG (không bị modal khác như form Họ/Tên đè lên).
+_RECT_TOPMOST_SEL_JS = r"""(function(sel){
+  var els = Array.from(document.querySelectorAll(sel));
+  for (var i = 0; i < els.length; i++) {
+    var e = els[i], r = e.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    var cx = r.x + r.width/2, cy = r.y + r.height/2;
+    var top = document.elementFromPoint(cx, cy);
+    if (top && (top === e || e.contains(top))) return [cx, cy];
+  }
+  return null;
+})(%s)"""
+
+# Form hỏi Họ/Tên trên tài khoản mới (`aria-modal="true"`, input firstName/lastName + nút Tiếp tục/Continue).
+_NAME_FORM_JS = r"""(function(){
+  function vis(e){ if(!e) return false; var r=e.getBoundingClientRect(); return r.width>0 && r.height>0; }
+  var fn = document.querySelector('input[name="firstName"], input[autocomplete="given-name"]');
+  var ln = document.querySelector('input[name="lastName"], input[autocomplete="family-name"]');
+  return {fn: vis(fn), ln: vis(ln)};
+})()"""
+
+_NAME_FORM_SUBMIT_JS = r"""(function(){
+  var inp = document.querySelector('input[name="firstName"], input[autocomplete="given-name"], input[name="lastName"], input[autocomplete="family-name"]');
+  var form = inp && (inp.closest('form') || inp.closest('[role=dialog]') || (inp.parentElement && inp.parentElement.parentElement && inp.parentElement.parentElement.parentElement));
+  if (!form) return null;
+  var b = form.querySelector('button[type="submit"]') || Array.from(form.querySelectorAll('button')).find(function(x){
+    return /continue|tiếp tục|save|lưu|submit|gửi/i.test((x.innerText||'').trim().normalize('NFC'));
+  });
+  if (!b || b.disabled || b.getAttribute('aria-disabled') === 'true') return null;
+  var r = b.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return null;
+  return {xy: [r.x + r.width/2, r.y + r.height/2], txt: (b.innerText||'').trim()};
+})()"""
+
+_RAND_FIRST_NAMES = ('Alex', 'Sam', 'Jordan', 'Taylor', 'Morgan', 'Casey', 'Riley', 'Jamie', 'Minh', 'Linh', 'An', 'Khoa')
+_RAND_LAST_NAMES = ('Nguyen', 'Tran', 'Le', 'Pham', 'Smith', 'Miller', 'Clark', 'Lewis', 'Walker', 'Hall')
 
 _WAIT_CHANGE_SECS = 20     # chờ trang đổi sang bước kế sau mỗi lần bấm
 _MAX_STEPS = 12
@@ -208,16 +246,46 @@ class MuseLogin:
         return False
 
     # ── màn hình chào sau đăng nhập ──
+    def fill_name_form(self) -> bool:
+        """Tài khoản mới có thể bật modal hỏi Họ/Tên (firstName/lastName) đè kín khung chat → điền ngẫu nhiên
+        và bấm Tiếp tục/Continue để không chắn bước gửi task hoặc bấm Save video."""
+        try:
+            st = self._ev(_NAME_FORM_JS) or {}
+            if not (st.get('fn') or st.get('ln')):
+                return False
+            first = random.choice(_RAND_FIRST_NAMES)
+            last = random.choice(_RAND_LAST_NAMES)
+            if st.get('ln'):
+                self._type_into('input[name="lastName"], input[autocomplete="family-name"]', last)
+            if st.get('fn'):
+                self._type_into('input[name="firstName"], input[autocomplete="given-name"]', first)
+            time.sleep(0.35)
+            sub = self._ev(_NAME_FORM_SUBMIT_JS)
+            if sub and sub.get('xy'):
+                self._click_xy(sub['xy'])
+                self.log('info', f'[muse-login] Muse hiện form Họ/Tên → tự điền "{first} {last}" và bấm "{sub.get("txt")}"')
+                time.sleep(1.2)
+                return True
+            self.log('warn', f'[muse-login] Đã điền "{first} {last}" vào form Họ/Tên nhưng nút Tiếp tục chưa bấm được')
+        except Exception as e:
+            self.log('warn', f'[muse-login] Điền form Họ/Tên lỗi: {e}')
+        return False
+
     def dismiss_popups(self) -> int:
-        """Tắt các popup quảng cáo đang hiện (rẻ — gọi mỗi vòng được). Trả số popup đã tắt."""
+        """Xử lý modal Họ/Tên (nếu có) trước, rồi tắt các popup quảng cáo đang nằm trên cùng (kiểm tra
+        elementFromPoint để không bấm trượt vào nền sau modal). Rẻ — gọi được trước mỗi lần gửi/tải."""
         n = 0
         try:
+            if self.fill_name_form():
+                n += 1
             for _ in range(4):
-                if not self._click_sel(_POPUP_CLOSE_SEL):
+                xy = self._ev(_RECT_TOPMOST_SEL_JS % json.dumps(_POPUP_CLOSE_SEL))
+                if not xy:
                     break
+                self._click_xy(xy)
                 n += 1
                 self.log('info', '[muse-login] Tắt popup quảng cáo (extension/app/connect to shop)')
-                time.sleep(1)
+                time.sleep(0.4)
         except Exception as e:
             self.log('warn', f'[muse-login] Tắt popup lỗi: {e}')
         return n
